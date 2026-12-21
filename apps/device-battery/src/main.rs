@@ -18,6 +18,7 @@ use std::time::Duration;
 use ui_cpui::{UiAction, UiEvent, Waker};
 use win_shell::{
     SingleInstanceGuard, TrayHost, is_launch_at_startup_enabled, set_launch_at_startup,
+    wake_existing_instance,
 };
 
 const INTERESTING_VIDS: &[u16] = &[
@@ -252,6 +253,125 @@ fn run_poll(json_mode: bool) {
     print_readings(&readings, json_mode);
 }
 
+fn redact_identifier(raw: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("id:{hash:016x}")
+}
+
+fn run_diagnose(out_path: Option<&str>) {
+    let hid = discover_hid_topology();
+    let bt = discover_bluetooth_pnp();
+    let mut scheduler = BatteryScheduler::new(default_providers());
+    let readings = scheduler.poll_once();
+    let config_path = default_config_path();
+    let config_exists = config_path.as_ref().is_some_and(|p| p.exists());
+    let (config, config_warning) = match &config_path {
+        Some(path) => load_config_or_default(path),
+        None => (AppConfig::default(), None),
+    };
+
+    let hid_interfaces: Vec<serde_json::Value> = match &hid {
+        Ok(scan) => scan
+            .interfaces
+            .iter()
+            .filter(|info| is_highlighted(info) || info.usage_page >= 0xFF00)
+            .map(|info| {
+                serde_json::json!({
+                    "vid": format!("{:04X}", info.vendor_id),
+                    "pid": format!("{:04X}", info.product_id),
+                    "rev": format!("{:04X}", info.version_number),
+                    "interface": info.interface_number,
+                    "usage_page": format!("{:04X}", info.usage_page),
+                    "usage": format!("{:04X}", info.usage),
+                    "has_battery_usage": info.has_battery_usage,
+                    "manufacturer": info.manufacturer,
+                    "product": info.product,
+                    "parent_ref": info.physical_parent_id.as_deref().map(redact_identifier),
+                    "input_report_len": info.input_report_len,
+                    "output_report_len": info.output_report_len,
+                    "feature_report_len": info.feature_report_len,
+                    "input_reports": fmt_report_caps(&info.input_reports),
+                    "output_reports": fmt_report_caps(&info.output_reports),
+                    "feature_reports": fmt_report_caps(&info.feature_reports),
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+
+    let bt_nodes: Vec<serde_json::Value> = match &bt {
+        Ok(nodes) => nodes
+            .iter()
+            .map(|dev| {
+                serde_json::json!({
+                    "name": dev.name,
+                    "connected": dev.connected,
+                    "battery_percent": dev.battery_percent,
+                    "instance_ref": redact_identifier(&dev.instance_id),
+                    "hardware_ids": dev.hardware_ids,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+
+    let payload = serde_json::json!({
+        "app": {
+            "name": env!("CARGO_PKG_NAME"),
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+        "runtime": {
+            "config_exists": config_exists,
+            "config_warning": config_warning,
+            "launch_at_startup": is_launch_at_startup_enabled(),
+            "layout": config.layout,
+            "theme": config.theme,
+            "tray_style": config.tray_style,
+            "split_tray_icons": config.split_tray_icons,
+            "poll_interval_secs": config.poll_interval_secs,
+            "low_battery_threshold": config.low_battery_threshold,
+            "charge_guard_percent": config.charge_guard_percent,
+            "override_count": config.devices.len(),
+        },
+        "hid": {
+            "total_paths": hid.as_ref().ok().map(|s| s.total_paths),
+            "inspected_paths": hid.as_ref().ok().map(|s| s.interfaces.len()),
+            "skipped_paths": hid.as_ref().ok().map(|s| s.skipped_paths),
+            "error": hid.as_ref().err().map(|e| e.to_string()),
+            "matched_interfaces": hid_interfaces,
+        },
+        "bluetooth": {
+            "error": bt.as_ref().err().map(|e| e.to_string()),
+            "nodes": bt_nodes,
+        },
+        "readings": readings,
+    });
+
+    let encoded = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+    if let Some(path) = out_path {
+        if let Some(parent) = std::path::Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("[device-battery] 无法创建诊断目录: {err}");
+            std::process::exit(1);
+        }
+        if let Err(err) = std::fs::write(path, encoded.as_bytes()) {
+            eprintln!("[device-battery] 写入诊断报告失败: {err}");
+            std::process::exit(1);
+        }
+        println!("[device-battery] 已导出脱敏诊断报告: {path}");
+    } else {
+        println!("{encoded}");
+    }
+}
+
 fn run_watch(interval_secs: u64, max_polls: Option<usize>) {
     let scheduler = BatteryScheduler::new(default_providers());
     let interval = Duration::from_secs(interval_secs.max(2));
@@ -292,11 +412,11 @@ fn run_watch(interval_secs: u64, max_polls: Option<usize>) {
             let _ = std::io::stdout().flush();
             last_snapshot = snap;
         }
-        if let Some(limit) = max_polls {
-            if count >= limit {
-                control.stop();
-                break;
-            }
+        if let Some(limit) = max_polls
+            && count >= limit
+        {
+            control.stop();
+            break;
         }
     }
     let _ = handle.join();
@@ -353,10 +473,10 @@ struct RuntimeState {
 
 fn send_ui_event(tx: &Sender<UiEvent>, waker_slot: &Arc<Mutex<Option<Waker>>>, event: UiEvent) {
     let _ = tx.send(event);
-    if let Ok(slot) = waker_slot.lock() {
-        if let Some(waker) = slot.as_ref() {
-            waker.wake();
-        }
+    if let Ok(slot) = waker_slot.lock()
+        && let Some(waker) = slot.as_ref()
+    {
+        waker.wake();
     }
 }
 
@@ -364,7 +484,11 @@ fn run_tray(opaque: bool, start_visible: bool) {
     let _guard = match SingleInstanceGuard::acquire_default() {
         Ok(Some(g)) => g,
         Ok(None) => {
-            eprintln!("[device-battery] 实例已在运行中。");
+            if wake_existing_instance() {
+                eprintln!("[device-battery] 实例已在运行中，已唤醒面板。");
+            } else {
+                eprintln!("[device-battery] 实例已在运行中。");
+            }
             return;
         }
         Err(err) => {
@@ -458,10 +582,10 @@ fn run_tray(opaque: bool, start_visible: bool) {
         }
         UiAction::SaveConfig(new_cfg) => {
             let sanitized = new_cfg.sanitized();
-            if let Some(path) = &action_cfg_path {
-                if let Err(err) = save_config_to(path, &sanitized) {
-                    eprintln!("[device-battery] 保存配置失败: {err}");
-                }
+            if let Some(path) = &action_cfg_path
+                && let Err(err) = save_config_to(path, &sanitized)
+            {
+                eprintln!("[device-battery] 保存配置失败: {err}");
             }
             let (startup_changed, icons, tray_style) = {
                 let Ok(mut st) = action_state.lock() else {
@@ -473,10 +597,10 @@ fn run_tray(opaque: bool, start_visible: bool) {
                 let icons = plan_tray_icons(&visible, &st.config);
                 (changed, icons, st.config.tray_style)
             };
-            if startup_changed {
-                if let Err(err) = set_launch_at_startup(sanitized.launch_at_startup) {
-                    eprintln!("[device-battery] 更新开机自启失败: {err}");
-                }
+            if startup_changed
+                && let Err(err) = set_launch_at_startup(sanitized.launch_at_startup)
+            {
+                eprintln!("[device-battery] 更新开机自启失败: {err}");
             }
             action_control.set_interval(Duration::from_secs(sanitized.poll_interval_secs));
             action_tray.update_icons(icons, tray_style);
@@ -515,27 +639,47 @@ fn run_tray(opaque: bool, start_visible: bool) {
 
 fn print_help() {
     println!(
-        "device-battery (P2)\n\
+        "device-battery v{}\n\
          Usage:\n\
          \tdevice-battery [--tray] [--opaque] [--start-visible]   Run tray app (default)\n\
          \tdevice-battery --probe [--all|--json]                  Zero-write hardware probe\n\
          \tdevice-battery --poll [--json]                         One-shot live battery poll\n\
          \tdevice-battery --watch [--interval SECS] [--max-polls N]\n\
-         \tdevice-battery --ui-demo [--opaque]                    Open preview popup window"
+         \tdevice-battery --diagnose [--out PATH]                 Export redacted diagnostic JSON\n\
+         \tdevice-battery --ui-demo [--opaque]                    Open preview popup window\n\
+         \tdevice-battery --version                               Print version",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let is_cli = args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--probe" | "--poll" | "--watch" | "--ui-demo" | "--help" | "-h"));
+    let is_cli = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--probe" | "--poll" | "--watch" | "--diagnose" | "--ui-demo" | "--help" | "-h" | "--version" | "-V"
+        )
+    });
     if is_cli {
         maybe_attach_console();
     }
 
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("device-battery {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
+        return;
+    }
+
+    if args.iter().any(|a| a == "--diagnose") {
+        let out_path = args
+            .windows(2)
+            .find(|w| w[0] == "--out")
+            .map(|w| w[1].as_str());
+        run_diagnose(out_path);
         return;
     }
 

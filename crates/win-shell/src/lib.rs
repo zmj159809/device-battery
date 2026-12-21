@@ -9,7 +9,7 @@ mod tray;
 pub use icon_render::{TrayIconRgba, render_tray_icon_rgba};
 pub use single_instance::SingleInstanceGuard;
 pub use startup::{is_launch_at_startup_enabled, set_launch_at_startup};
-pub use tray::{TrayHandle, TrayHost};
+pub use tray::{TrayHandle, TrayHost, wake_existing_instance};
 
 use thiserror::Error;
 

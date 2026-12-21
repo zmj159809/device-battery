@@ -95,11 +95,11 @@ impl SchedulerControl {
     pub fn set_interval(&self, interval: Duration) {
         let clamped = interval.max(Duration::from_secs(1));
         let (lock, cvar) = &*self.shared;
-        if let Ok(mut st) = lock.lock() {
-            if st.interval != clamped {
-                st.interval = clamped;
-                cvar.notify_all();
-            }
+        if let Ok(mut st) = lock.lock()
+            && st.interval != clamped
+        {
+            st.interval = clamped;
+            cvar.notify_all();
         }
     }
 

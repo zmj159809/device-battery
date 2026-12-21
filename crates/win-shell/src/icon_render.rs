@@ -36,6 +36,8 @@ const BADGE_BG: Rgba = Rgba::new(0x1E, 0x29, 0x3B, 0xFF);
 const BADGE_BORDER: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0x33);
 const TEXT_WHITE: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
 const ACCENT_CHARGING: Rgba = Rgba::new(0x22, 0xC5, 0x5E, 0xFF);
+const ACCENT_BOLT: Rgba = Rgba::new(0xFA, 0xCC, 0x15, 0xFF);
+const BOLT_HALO: Rgba = Rgba::new(0x0F, 0x17, 0x2A, 0xEE);
 const ACCENT_LOW: Rgba = Rgba::new(0xEF, 0x44, 0x44, 0xFF);
 const ACCENT_ASLEEP: Rgba = Rgba::new(0x94, 0xA3, 0xB8, 0xFF);
 
@@ -197,6 +199,9 @@ pub fn render_tray_icon_rgba(spec: &TrayIconSpec, style: TrayIconStyle, size: u3
                 (text_bottom - 2).max(5),
                 fg,
             );
+            if !spec.asleep && spec.charge_state == ChargeState::Charging {
+                draw_charging_bolt_badge(&mut canvas);
+            }
         }
         TrayIconStyle::IconAndNumber => {
             let top_h = (size as f32 * 0.34).round().max(5.0) as i32;
@@ -211,6 +216,9 @@ pub fn render_tray_icon_rgba(spec: &TrayIconSpec, style: TrayIconStyle, size: u3
                 (size as i32 - top_h - 3).max(5),
                 fg,
             );
+            if !spec.asleep && spec.charge_state == ChargeState::Charging {
+                draw_charging_bolt_badge(&mut canvas);
+            }
         }
         TrayIconStyle::IconOnly => {
             draw_battery_icon(&mut canvas, spec, accent.unwrap_or(fg));
@@ -430,6 +438,27 @@ fn draw_device_glyph(
     }
 }
 
+fn draw_charging_bolt_badge(canvas: &mut Canvas) {
+    let s = canvas.size as i32;
+    let bolt_small: [u8; 5] = [0b0010, 0b0110, 0b1111, 0b0110, 0b1100];
+    let bolt_std: [u8; 7] = [
+        0b00110, 0b01100, 0b11111, 0b00110, 0b01100, 0b11000, 0b10000,
+    ];
+    let (rows, w, scale): (&[u8], i32, i32) = if s < 22 {
+        (&bolt_small, 4, 1)
+    } else if s < 44 {
+        (&bolt_std, 5, 1)
+    } else {
+        (&bolt_std, 5, 2)
+    };
+    let bx = (s - w * scale).max(0);
+    let by = 0;
+    for (dy, dx) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        canvas.draw_bitmap(bx + dx, by + dy, rows, w, scale, BOLT_HALO);
+    }
+    canvas.draw_bitmap(bx, by, rows, w, scale, ACCENT_BOLT);
+}
+
 fn draw_battery_icon(canvas: &mut Canvas, spec: &TrayIconSpec, color: Rgba) {
     let s = canvas.size as i32;
     let pad_x = (s / 8).max(2);
@@ -640,6 +669,35 @@ mod tests {
             spec.kind = Some(kind);
             let img = render_tray_icon_rgba(&spec, TrayIconStyle::IconAndNumber, 32);
             assert_eq!(img.bgra.len(), 32 * 32 * 4);
+        }
+    }
+
+    #[test]
+    fn charging_badge_differs_from_full_and_discharging_across_styles() {
+        for size in [16u32, 24, 32] {
+            for style in [
+                TrayIconStyle::Number,
+                TrayIconStyle::IconAndNumber,
+                TrayIconStyle::IconOnly,
+            ] {
+                let discharging = render_tray_icon_rgba(
+                    &sample_spec(Some(65), ChargeState::Discharging, false, false),
+                    style,
+                    size,
+                );
+                let charging = render_tray_icon_rgba(
+                    &sample_spec(Some(65), ChargeState::Charging, false, false),
+                    style,
+                    size,
+                );
+                let full = render_tray_icon_rgba(
+                    &sample_spec(Some(100), ChargeState::Full, false, false),
+                    style,
+                    size,
+                );
+                assert_ne!(discharging.bgra, charging.bgra, "size={size} style={style:?}");
+                assert_ne!(full.bgra, charging.bgra, "size={size} style={style:?}");
+            }
         }
     }
 }

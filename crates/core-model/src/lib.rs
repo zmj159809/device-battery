@@ -28,7 +28,7 @@ pub enum CoreModelError {
     TomlDeserialize {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize config TOML: {0}")]
     TomlSerialize(#[from] toml::ser::Error),

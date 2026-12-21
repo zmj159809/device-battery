@@ -1,4 +1,6 @@
 /target
+/dist
+*.pfx
 **/*.rs.bk
 *.pdb
 *.log

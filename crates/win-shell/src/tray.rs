@@ -12,23 +12,44 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+    NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, HICON, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
-use windows_core::PCWSTR;
+use windows_core::{GUID, PCWSTR};
 
 const TRAY_CLASS_NAME: &str = "DeviceBatteryTrayClass";
+const WAKE_MSG_NAME: &str = "DeviceBatteryWakePopup";
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_DRAIN: u32 = WM_APP + 2;
+
+const GUID_SLOT_PRIMARY: GUID = GUID::from_values(
+    0xA7E3_C410,
+    0x5B2F,
+    0x4D8E,
+    [0x9C, 0x14, 0x2F, 0x6A, 0x8B, 0x3D, 0x0E, 0x01],
+);
+const GUID_SLOT_MOUSE: GUID = GUID::from_values(
+    0xA7E3_C410,
+    0x5B2F,
+    0x4D8E,
+    [0x9C, 0x14, 0x2F, 0x6A, 0x8B, 0x3D, 0x0E, 0x02],
+);
+const GUID_SLOT_KEYBOARD: GUID = GUID::from_values(
+    0xA7E3_C410,
+    0x5B2F,
+    0x4D8E,
+    [0x9C, 0x14, 0x2F, 0x6A, 0x8B, 0x3D, 0x0E, 0x03],
+);
 
 const MENU_TOGGLE_POPUP: usize = 1001;
 const MENU_REFRESH_NOW: usize = 1002;
@@ -38,7 +59,7 @@ const MENU_QUIT: usize = 1005;
 
 enum CallbackAction {
     Emit(TrayCommand),
-    ContextMenu(u32),
+    ContextMenu(u32, bool),
 }
 
 enum TrayAction {
@@ -59,12 +80,14 @@ struct ActiveIcon {
     spec: TrayIconSpec,
     style: TrayIconStyle,
     hicon: HICON,
+    use_guid: bool,
 }
 
 struct TrayState {
     on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
     queue: Arc<Mutex<VecDeque<TrayAction>>>,
     taskbar_created_msg: u32,
+    wake_msg: u32,
     icons: BTreeMap<u32, ActiveIcon>,
 }
 
@@ -100,7 +123,7 @@ impl TrayState {
             .collect();
         for id in removed {
             if let Some(active) = self.icons.remove(&id) {
-                delete_notify_icon(hwnd, id);
+                delete_notify_icon(hwnd, id, active.use_guid);
                 destroy_icon(active.hicon);
             }
         }
@@ -119,23 +142,32 @@ impl TrayState {
                 continue;
             };
 
-            let nid = build_icon_data(hwnd, id, new_hicon, &spec.tooltip);
-            let already_present = self.icons.contains_key(&id);
-            let ok = unsafe {
-                if already_present {
+            let existing_use_guid = self.icons.get(&id).map(|active| active.use_guid);
+            let registered_use_guid = if let Some(use_guid) = existing_use_guid {
+                let nid = build_icon_data(hwnd, id, new_hicon, &spec.tooltip, use_guid);
+                if unsafe {
                     Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
                         || Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+                } {
+                    Some(use_guid)
+                } else if use_guid {
+                    let fallback = build_icon_data(hwnd, id, new_hicon, &spec.tooltip, false);
+                    unsafe { Shell_NotifyIconW(NIM_ADD, &fallback).as_bool() }.then_some(false)
                 } else {
-                    Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+                    None
                 }
+            } else {
+                add_icon_prefer_guid(hwnd, id, new_hicon, &spec.tooltip)
             };
-            if ok {
+
+            if let Some(use_guid) = registered_use_guid {
                 if let Some(prev) = self.icons.insert(
                     id,
                     ActiveIcon {
                         spec,
                         style,
                         hicon: new_hicon,
+                        use_guid,
                     },
                 ) {
                     destroy_icon(prev.hicon);
@@ -148,7 +180,7 @@ impl TrayState {
 
     fn readd_all(&self, hwnd: HWND) {
         for (&id, active) in &self.icons {
-            let nid = build_icon_data(hwnd, id, active.hicon, &active.spec.tooltip);
+            let nid = build_icon_data(hwnd, id, active.hicon, &active.spec.tooltip, active.use_guid);
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
             }
@@ -156,7 +188,7 @@ impl TrayState {
     }
 
     fn show_balloon(&self, hwnd: HWND, title: &str, body: &str, is_warning: bool) {
-        let Some((&id, _)) = self.icons.iter().next() else {
+        let Some((&id, active)) = self.icons.iter().next() else {
             return;
         };
         let mut nid = NOTIFYICONDATAW {
@@ -167,6 +199,12 @@ impl TrayState {
             dwInfoFlags: if is_warning { NIIF_WARNING } else { NIIF_INFO },
             ..Default::default()
         };
+        if active.use_guid
+            && let Some(guid) = slot_guid(id)
+        {
+            nid.uFlags |= NIF_GUID;
+            nid.guidItem = guid;
+        }
         write_wide_fixed(&mut nid.szInfoTitle, title);
         write_wide_fixed(&mut nid.szInfo, body);
         unsafe {
@@ -175,23 +213,39 @@ impl TrayState {
     }
 
     fn prepare_callback(&self, hwnd: HWND, uid: u32, event: u32) -> Option<(CommandCallback, CallbackAction)> {
+        let use_guid = self.icons.get(&uid).is_some_and(|active| active.use_guid);
         match event {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                let (anchor_x, anchor_y) = icon_anchor(hwnd, uid);
+                let (anchor_x, anchor_y) = icon_anchor(hwnd, uid, use_guid);
                 Some((
                     Arc::clone(&self.on_command),
                     CallbackAction::Emit(TrayCommand::TogglePopup { anchor_x, anchor_y }),
                 ))
             }
-            WM_RBUTTONUP => Some((Arc::clone(&self.on_command), CallbackAction::ContextMenu(uid))),
+            WM_RBUTTONUP => Some((
+                Arc::clone(&self.on_command),
+                CallbackAction::ContextMenu(uid, use_guid),
+            )),
             _ => None,
         }
+    }
+
+    fn prepare_wake(&self, hwnd: HWND) -> (CommandCallback, TrayCommand) {
+        let (anchor_x, anchor_y) = if let Some((&uid, active)) = self.icons.iter().next() {
+            icon_anchor(hwnd, uid, active.use_guid)
+        } else {
+            cursor_pos()
+        };
+        (
+            Arc::clone(&self.on_command),
+            TrayCommand::TogglePopup { anchor_x, anchor_y },
+        )
     }
 
     fn cleanup(&mut self, hwnd: HWND) {
         let icons = std::mem::take(&mut self.icons);
         for (id, active) in icons {
-            delete_notify_icon(hwnd, id);
+            delete_notify_icon(hwnd, id, active.use_guid);
             destroy_icon(active.hicon);
         }
     }
@@ -246,6 +300,23 @@ impl TrayHandle {
     }
 }
 
+/// Sends a wake message to an already-running tray instance so it toggles its popup panel.
+pub fn wake_existing_instance() -> bool {
+    let class_name = to_wide(TRAY_CLASS_NAME);
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) }) else {
+        return false;
+    };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let wake_msg_name = to_wide(WAKE_MSG_NAME);
+    let wake_msg = unsafe { RegisterWindowMessageW(PCWSTR(wake_msg_name.as_ptr())) };
+    if wake_msg == 0 {
+        return false;
+    }
+    unsafe { PostMessageW(Some(hwnd), wake_msg, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
 /// Owns the background tray message-window thread and cleans up all tray resources on drop.
 pub struct TrayHost {
     handle: TrayHandle,
@@ -284,11 +355,14 @@ impl TrayHost {
                 let taskbar_msg_name = to_wide("TaskbarCreated");
                 let taskbar_created_msg =
                     unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr())) };
+                let wake_msg_name = to_wide(WAKE_MSG_NAME);
+                let wake_msg = unsafe { RegisterWindowMessageW(PCWSTR(wake_msg_name.as_ptr())) };
 
                 let state = Box::new(TrayState {
                     on_command,
                     queue: thread_queue,
                     taskbar_created_msg,
+                    wake_msg,
                     icons: BTreeMap::new(),
                 });
                 let state_ptr = Box::into_raw(state);
@@ -409,8 +483,8 @@ unsafe extern "system" fn tray_wndproc(
             if let Some((on_command, action)) = pending {
                 match action {
                     CallbackAction::Emit(cmd) => on_command(cmd),
-                    CallbackAction::ContextMenu(uid) => {
-                        if let Some(cmd) = show_context_menu(hwnd, uid) {
+                    CallbackAction::ContextMenu(uid, use_guid) => {
+                        if let Some(cmd) = show_context_menu(hwnd, uid, use_guid) {
                             on_command(cmd);
                         }
                     }
@@ -434,11 +508,20 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         _ => {
-            if let Some(state) = unsafe { state_mut(hwnd) }
-                && state.taskbar_created_msg != 0
-                && msg == state.taskbar_created_msg
-            {
-                state.readd_all(hwnd);
+            let wake_action = unsafe { state_mut(hwnd) }.and_then(|state| {
+                if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                    state.readd_all(hwnd);
+                    return Some(None);
+                }
+                if state.wake_msg != 0 && msg == state.wake_msg {
+                    return Some(Some(state.prepare_wake(hwnd)));
+                }
+                None
+            });
+            if let Some(maybe_wake) = wake_action {
+                if let Some((on_command, cmd)) = maybe_wake {
+                    on_command(cmd);
+                }
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -459,6 +542,30 @@ fn slot_id(slot: TraySlot) -> u32 {
     slot as u32
 }
 
+fn slot_guid(uid: u32) -> Option<GUID> {
+    match uid {
+        1 => Some(GUID_SLOT_PRIMARY),
+        2 => Some(GUID_SLOT_MOUSE),
+        3 => Some(GUID_SLOT_KEYBOARD),
+        _ => None,
+    }
+}
+
+fn add_icon_prefer_guid(hwnd: HWND, uid: u32, hicon: HICON, tooltip: &str) -> Option<bool> {
+    let nid_guid = build_icon_data(hwnd, uid, hicon, tooltip, true);
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool() } {
+        return Some(true);
+    }
+    // Recover from a stale icon registration for the same executable path.
+    delete_notify_icon(hwnd, uid, true);
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool() } {
+        return Some(true);
+    }
+    // Fall back to plain (hWnd, uID) if another exe path already owns this GUID.
+    let nid_plain = build_icon_data(hwnd, uid, hicon, tooltip, false);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid_plain).as_bool() }.then_some(false)
+}
+
 fn current_tray_icon_size() -> u32 {
     let metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
     if metric <= 0 {
@@ -468,7 +575,13 @@ fn current_tray_icon_size() -> u32 {
     }
 }
 
-fn build_icon_data(hwnd: HWND, uid: u32, hicon: HICON, tooltip: &str) -> NOTIFYICONDATAW {
+fn build_icon_data(
+    hwnd: HWND,
+    uid: u32,
+    hicon: HICON,
+    tooltip: &str,
+    use_guid: bool,
+) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -478,17 +591,29 @@ fn build_icon_data(hwnd: HWND, uid: u32, hicon: HICON, tooltip: &str) -> NOTIFYI
         hIcon: hicon,
         ..Default::default()
     };
+    if use_guid
+        && let Some(guid) = slot_guid(uid)
+    {
+        nid.uFlags |= NIF_GUID;
+        nid.guidItem = guid;
+    }
     write_wide_fixed(&mut nid.szTip, tooltip);
     nid
 }
 
-fn delete_notify_icon(hwnd: HWND, uid: u32) {
-    let nid = NOTIFYICONDATAW {
+fn delete_notify_icon(hwnd: HWND, uid: u32, use_guid: bool) {
+    let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: uid,
         ..Default::default()
     };
+    if use_guid
+        && let Some(guid) = slot_guid(uid)
+    {
+        nid.uFlags = NIF_GUID;
+        nid.guidItem = guid;
+    }
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
@@ -502,7 +627,21 @@ fn destroy_icon(hicon: HICON) {
     }
 }
 
-fn icon_anchor(hwnd: HWND, uid: u32) -> (i32, i32) {
+fn icon_anchor(hwnd: HWND, uid: u32, use_guid: bool) -> (i32, i32) {
+    if use_guid
+        && let Some(guid) = slot_guid(uid)
+    {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            guidItem: guid,
+            ..Default::default()
+        };
+        if let Ok(rect) = unsafe { Shell_NotifyIconGetRect(&id) } {
+            let cx = (rect.left + rect.right) / 2;
+            let cy = if rect.top > 0 { rect.top } else { rect.bottom };
+            return (cx, cy);
+        }
+    }
     let id = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
         hWnd: hwnd,
@@ -526,7 +665,7 @@ fn cursor_pos() -> (i32, i32) {
     }
 }
 
-fn show_context_menu(hwnd: HWND, uid: u32) -> Option<TrayCommand> {
+fn show_context_menu(hwnd: HWND, uid: u32, use_guid: bool) -> Option<TrayCommand> {
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     let label_toggle = to_wide("显示/隐藏面板");
     let label_refresh = to_wide("立即刷新");
@@ -556,7 +695,7 @@ fn show_context_menu(hwnd: HWND, uid: u32) -> Option<TrayCommand> {
 
     match selected.0 as usize {
         MENU_TOGGLE_POPUP => {
-            let (anchor_x, anchor_y) = icon_anchor(hwnd, uid);
+            let (anchor_x, anchor_y) = icon_anchor(hwnd, uid, use_guid);
             Some(TrayCommand::TogglePopup { anchor_x, anchor_y })
         }
         MENU_REFRESH_NOW => Some(TrayCommand::RefreshNow),
@@ -564,5 +703,25 @@ fn show_context_menu(hwnd: HWND, uid: u32) -> Option<TrayCommand> {
         MENU_OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
         MENU_QUIT => Some(TrayCommand::Quit),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TraySlot, slot_guid, slot_id};
+    use windows_core::GUID;
+
+    #[test]
+    fn tray_slots_map_to_distinct_non_zero_guids() {
+        let g1 = slot_guid(slot_id(TraySlot::Primary)).expect("primary guid");
+        let g2 = slot_guid(slot_id(TraySlot::Mouse)).expect("mouse guid");
+        let g3 = slot_guid(slot_id(TraySlot::Keyboard)).expect("keyboard guid");
+        assert_ne!(g1, GUID::zeroed());
+        assert_ne!(g2, GUID::zeroed());
+        assert_ne!(g3, GUID::zeroed());
+        assert_ne!(g1, g2);
+        assert_ne!(g1, g3);
+        assert_ne!(g2, g3);
+        assert!(slot_guid(99).is_none());
     }
 }

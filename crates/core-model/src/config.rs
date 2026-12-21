@@ -94,7 +94,7 @@ pub fn load_config_from(path: &Path) -> Result<AppConfig, CoreModelError> {
     let parsed: AppConfig =
         toml::from_str(&raw).map_err(|source| CoreModelError::TomlDeserialize {
             path: path.to_path_buf(),
-            source,
+            source: Box::new(source),
         })?;
     Ok(parsed.sanitized())
 }
@@ -115,13 +115,13 @@ pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), CoreModelEr
             path: path.to_path_buf(),
         })?;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| CoreModelError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| CoreModelError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
     }
 
     let sanitized = config.sanitized();

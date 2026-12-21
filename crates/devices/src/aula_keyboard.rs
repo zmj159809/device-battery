@@ -135,8 +135,8 @@ pub fn discover_fa09_candidates(interfaces: &[HidInterfaceInfo]) -> Vec<ByCandid
             .iter()
             .copied()
             .filter(|i| {
-                ((i.usage_page == 0xFF02 && i.usage == 0x0002)
-                    || (i.usage_page == 0xFF04 && i.usage == 0x0002))
+                (i.usage_page == 0xFF02 || i.usage_page == 0xFF04)
+                    && i.usage == 0x0002
                     && is_proven_by_transport(i)
             })
             .collect();
@@ -282,26 +282,26 @@ pub fn poll_fa09_with_transport(
 ) -> (Option<BatteryReading>, Option<Option<&'static str>>) {
     let mut resolved_model: Option<Option<&'static str>> = known_model.map(Some);
 
-    if try_identify && resolved_model.is_none() {
-        if let Ok(written) = transport.write_output(&IDENTITY_REQUEST)
-            && written == IDENTITY_REQUEST.len()
-        {
-            let mut buf = [0u8; 32];
-            for _ in 0..MAX_READS {
-                let Ok(n) = transport.read_input(&mut buf, Duration::from_millis(600)) else {
-                    break;
-                };
-                if n == 0 {
-                    break;
-                }
-                if let Some(model) = parse_identity_model(&buf[..n]) {
-                    resolved_model = Some(Some(model));
-                    break;
-                }
-                if extract_payload(&buf[..n], 0x05).is_some() {
-                    resolved_model = Some(None);
-                    break;
-                }
+    if try_identify
+        && resolved_model.is_none()
+        && let Ok(written) = transport.write_output(&IDENTITY_REQUEST)
+        && written == IDENTITY_REQUEST.len()
+    {
+        let mut buf = [0u8; 32];
+        for _ in 0..MAX_READS {
+            let Ok(n) = transport.read_input(&mut buf, Duration::from_millis(600)) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            if let Some(model) = parse_identity_model(&buf[..n]) {
+                resolved_model = Some(Some(model));
+                break;
+            }
+            if extract_payload(&buf[..n], 0x05).is_some() {
+                resolved_model = Some(None);
+                break;
             }
         }
     }
