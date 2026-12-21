@@ -193,8 +193,20 @@ pub enum ByBatteryOutcome {
     AsleepZero,
 }
 
+fn checksum_valid(reply: &[u8]) -> bool {
+    reply.len() == BY_REPORT_LEN
+        && reply[BY_REPORT_LEN - 1]
+            == reply[..BY_REPORT_LEN - 1]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b))
+}
+
 /// Parse a 20-byte BY battery reply (either `0x4A` response or `0x0A`/`0x05` async push).
-/// When `known_model` is false (generic AULA / unknown FA09 firmware), charging stays `Unknown`.
+///
+/// Known M HUB models trust the flag byte unconditionally. Generic `3554:FA09` firmware
+/// (e.g. model code `03 00 00 00 00 8F`, verified live returning `flags = 0x10` while charging)
+/// only promotes `Charging`/`Full` when the 20-byte additive checksum and nibble range validate,
+/// leaving `0x00` as `Unknown`.
 pub fn parse_by_battery_reply(reply: &[u8], known_model: bool) -> Option<ByBatteryOutcome> {
     if reply.len() != BY_REPORT_LEN {
         return None;
@@ -213,15 +225,30 @@ pub fn parse_by_battery_reply(reply: &[u8], known_model: bool) -> Option<ByBatte
         return Some(ByBatteryOutcome::AsleepZero);
     }
 
+    let full = flags & 0x0F;
+    let charge = flags >> 4;
+
     if !known_model {
+        let charge_state = if checksum_valid(reply)
+            && matches!(full, 0 | 1)
+            && matches!(charge, 0 | 1)
+        {
+            if charge == 1 && level < 100 {
+                ChargeState::Charging
+            } else if full == 1 && level == 100 {
+                ChargeState::Full
+            } else {
+                ChargeState::Unknown
+            }
+        } else {
+            ChargeState::Unknown
+        };
         return Some(ByBatteryOutcome::Reading {
             percent: level,
-            charge_state: ChargeState::Unknown,
+            charge_state,
         });
     }
 
-    let full = flags & 0x0F;
-    let charge = flags >> 4;
     if !matches!(full, 0 | 1) || !matches!(charge, 0 | 1) {
         return None;
     }
@@ -540,7 +567,7 @@ mod tests {
 
         let mut valid = [0u8; 20];
         valid[..7].copy_from_slice(&[0x13, 0x4A, 0x01, 0x00, 0x02, 68, 0x10]);
-        // Unknown generic FA09 leaves charging Unknown
+        // Bad checksum on generic FA09 keeps charging Unknown
         assert_eq!(
             parse_by_battery_reply(&valid, false),
             Some(ByBatteryOutcome::Reading {
@@ -548,7 +575,29 @@ mod tests {
                 charge_state: ChargeState::Unknown
             })
         );
-        // Known model honors charge nibble
+        // Live captured generic 3554:FA09 charging reply (47%, flags=0x10, sum=0x9F)
+        let mut live_4a = [0u8; 20];
+        live_4a[..7].copy_from_slice(&[0x13, 0x4A, 0x01, 0x00, 0x02, 0x2F, 0x10]);
+        live_4a[19] = 0x9F;
+        assert_eq!(
+            parse_by_battery_reply(&live_4a, false),
+            Some(ByBatteryOutcome::Reading {
+                percent: 47,
+                charge_state: ChargeState::Charging
+            })
+        );
+        // Live captured generic 3554:FA09 async 0x0A push (47%, flags=0x10, sum=0x66)
+        let mut live_0a = [0u8; 20];
+        live_0a[..8].copy_from_slice(&[0x13, 0x0A, 0x01, 0x00, 0x04, 0x05, 0x2F, 0x10]);
+        live_0a[19] = 0x66;
+        assert_eq!(
+            parse_by_battery_reply(&live_0a, false),
+            Some(ByBatteryOutcome::Reading {
+                percent: 47,
+                charge_state: ChargeState::Charging
+            })
+        );
+        // Known model honors charge nibble even without checksum gate
         assert_eq!(
             parse_by_battery_reply(&valid, true),
             Some(ByBatteryOutcome::Reading {
