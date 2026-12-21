@@ -2,6 +2,7 @@ use core_model::{AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceK
 use hid_core::bluetooth::discover_bluetooth_pnp;
 use hid_core::topology::{HidInterfaceInfo, ReportIdCap, discover_hid_topology};
 use std::collections::BTreeMap;
+use std::io::Write;
 
 const INTERESTING_VIDS: &[u16] = &[
     0x046D, // Logitech
@@ -167,10 +168,16 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--ui-demo") {
+        let opaque = args.iter().any(|a| a == "--opaque");
+        println!(
+            "[device-battery] 正在打开 CPUI 演示窗口（居中显示，{}模式；按 Esc / 右上角 × / Ctrl+C 退出；可加 --opaque 切换标准边框）...",
+            if opaque { "标准边框" } else { "透明圆角置顶" }
+        );
+        let _ = std::io::stdout().flush();
         let preview = vec![
             BatteryReading {
                 device_id: "logi-046d-c547-slot1".into(),
-                display_name: "罗技无线鼠标 (046D:C547)".into(),
+                display_name: "罗技无线鼠标".into(),
                 kind: DeviceKind::Mouse,
                 connection: ConnectionKind::Receiver24G,
                 percent: Some(84),
@@ -184,7 +191,7 @@ fn main() {
             },
             BatteryReading {
                 device_id: "aula-3554-fa09".into(),
-                display_name: "狼蛛无线键盘 (3554:FA09)".into(),
+                display_name: "狼蛛无线键盘".into(),
                 kind: DeviceKind::Keyboard,
                 connection: ConnectionKind::Receiver24G,
                 percent: Some(62),
@@ -197,12 +204,15 @@ fn main() {
                 confirmed_at_unix: 0,
             },
         ];
-        if let Err(err) = ui_cpui::run_demo(preview, AppConfig::default()) {
-            eprintln!("cpui demo failed: {err}");
+        if let Err(err) = ui_cpui::run_demo(preview, AppConfig::default(), opaque) {
+            eprintln!("[device-battery] cpui 演示启动失败: {err}");
             std::process::exit(1);
         }
+        println!("[device-battery] CPUI 演示窗口已关闭。");
         return;
     }
 
-    println!("device-battery (P0 bootstrap). Flags: `--probe [--all|--json]`, `--ui-demo`");
+    println!(
+        "device-battery (P0 bootstrap). Flags: `--probe [--all|--json]`, `--ui-demo [--opaque]`"
+    );
 }

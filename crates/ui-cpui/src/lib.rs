@@ -2,9 +2,11 @@
 
 use core_model::{AppConfig, BatteryReading, ChargeState, DeviceKind, PopupLayout, ThemeMode, TrayIconStyle};
 use cpui::{
-    App, Appearance, Color, IconName, LineCap, Options, Path, Rect, StrokeStyle, Ui, Window,
+    App, AppControl, Appearance, Color, IconName, Key, LineCap, Options, Path, Rect, StrokeStyle,
+    Ui, Window,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::time::{Duration, Instant};
 
 const APPEARANCE_OPTIONS: [(ThemeMode, &str); 3] = [
     (ThemeMode::System, "跟随系统"),
@@ -29,6 +31,12 @@ pub struct BatteryUiApp {
     pub config: AppConfig,
     pub sample_alias: String,
     last_applied_theme: Option<ThemeMode>,
+    /// One-shot post-show settle deadline to guard against Windows `SWP_ASYNCWINDOWPOS` +
+    /// `UpdateLayeredWindow` first-frame size mismatch races in transparent layered windows.
+    layered_settle_at: Option<Instant>,
+    layered_settled: bool,
+    initial_focus_pending: bool,
+    opaque_window: bool,
 }
 
 impl BatteryUiApp {
@@ -39,7 +47,22 @@ impl BatteryUiApp {
             config,
             sample_alias: String::new(),
             last_applied_theme: Some(initial_theme),
+            layered_settle_at: None,
+            layered_settled: true,
+            initial_focus_pending: false,
+            opaque_window: false,
         }
+    }
+
+    pub fn new_live(readings: Vec<BatteryReading>, config: AppConfig, opaque: bool) -> Self {
+        let mut app = Self::new(readings, config);
+        app.opaque_window = opaque;
+        app.initial_focus_pending = true;
+        if !opaque {
+            app.layered_settle_at = Some(Instant::now() + Duration::from_millis(120));
+            app.layered_settled = false;
+        }
+        app
     }
 
     pub fn settings_window() -> Window {
@@ -77,19 +100,31 @@ impl BatteryUiApp {
     }
 
     fn render_popup(&mut self, ui: &mut Ui<'_>) {
+        if ui.key_pressed(Key::Escape) {
+            ui.close_window();
+            return;
+        }
+
+        if let Some(deadline) = self.layered_settle_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.layered_settle_at = None;
+                self.layered_settled = true;
+            } else {
+                ui.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
+
         if self.last_applied_theme != Some(self.config.theme) {
             ui.set_appearance(Self::to_appearance(self.config.theme));
             self.last_applied_theme = Some(self.config.theme);
         }
 
-        ui.column()
-            .fill()
-            .p(16)
-            .gap(12)
-            .rounded_lg()
-            .bg_surface()
-            .bordered()
-            .children(|ui| {
+        let mut root = ui.column().fill().p(16).gap(12).bg_surface();
+        if !self.opaque_window {
+            root = root.rounded_lg().bordered();
+        }
+        root.children(|ui| {
                 // Header bar (draggable when floating)
                 ui.row()
                     .w_fill()
@@ -158,11 +193,18 @@ impl BatteryUiApp {
                         ui.column().w_fill().gap(6).items_center().children(|ui| {
                             let pct = dev.percent;
                             let charge = dev.charge_state;
+                            let settled = self.layered_settled;
                             ui.canvas(76, 76).paint(move |p| {
                                 let (w, h) = p.size();
                                 let center = (w * 0.5, h * 0.5);
                                 let radius = w.min(h) * 0.5 - 7.0;
-                                let track = p.theme().border;
+                                // Tiny 1-bit alpha delta on the pre-settle frame guarantees one
+                                // post-show layered commit after Win32 `SWP_ASYNCWINDOWPOS` settles.
+                                let track = if settled {
+                                    p.theme().border
+                                } else {
+                                    p.theme().border.alpha(0.99)
+                                };
                                 p.circle(center, radius, 6.0, track);
 
                                 if let Some(val) = pct {
@@ -221,9 +263,14 @@ impl BatteryUiApp {
 
                             let pct = dev.percent;
                             let charge = dev.charge_state;
-                            ui.canvas(296, 10).paint(move |p| {
+                            let settled = self.layered_settled;
+                            ui.canvas(316, 10).paint(move |p| {
                                 let (w, h) = p.size();
-                                let track = p.theme().border;
+                                let track = if settled {
+                                    p.theme().border
+                                } else {
+                                    p.theme().border.alpha(0.99)
+                                };
                                 p.rounded(Rect::new(0.0, 0.0, w, h), h * 0.5, track);
                                 if let Some(val) = pct {
                                     let fill_w = (w * (f32::from(val.min(100)) / 100.0)).max(h);
@@ -289,18 +336,40 @@ impl App for BatteryUiApp {
             self.render_popup(ui);
         }
     }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
+        if std::mem::take(&mut self.initial_focus_pending)
+            && app.windows().contains(&Window::MAIN)
+        {
+            app.focus_window(Window::MAIN);
+        }
+    }
 }
 
 /// Launch the interactive P0 CPUI popup + settings demo window.
-pub fn run_demo(readings: Vec<BatteryReading>, config: AppConfig) -> Result<(), cpui::Error> {
-    let options = Options::new("设备电量")
-        .size(360, 260)
+pub fn run_demo(
+    readings: Vec<BatteryReading>,
+    config: AppConfig,
+    opaque: bool,
+) -> Result<(), cpui::Error> {
+    let mut options = Options::new("设备电量")
+        .size(380, 276)
         .resizable(false)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true);
-    cpui::run(options, BatteryUiApp::new(readings, config))
+        .centered()
+        .focused(true);
+    if opaque {
+        options = options.decorations(true).transparent(false);
+    } else {
+        options = options
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true);
+    }
+    cpui::run(options, BatteryUiApp::new_live(readings, config, opaque))
 }
 
 #[cfg(test)]
@@ -374,5 +443,30 @@ mod tests {
         app.config.layout = PopupLayout::Bar;
         let out3 = ctx.frame(&mut target, &mut app);
         assert!(out3.drawn && out3.damaged > 0.0, "layout change must mark damaged region");
+    }
+
+    #[test]
+    fn live_transparent_settle_commits_once_then_returns_to_idle() {
+        let mut target = Offscreen::new_transparent(380.0, 276.0, 1.0)
+            .expect("transparent offscreen target should initialize");
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = BatteryUiApp::new_live(sample_readings(), AppConfig::default(), false);
+
+        // Frame 1: pre-settle frame (timer pending)
+        let out1 = ctx.frame(&mut target, &mut app);
+        assert!(out1.drawn && out1.damaged > 0.0);
+        assert!(!app.layered_settled);
+
+        // Frame 2: settle deadline expires -> forces one non-zero damage commit for UpdateLayeredWindow
+        app.layered_settle_at = Some(Instant::now() - Duration::from_millis(1));
+        let out2 = ctx.frame(&mut target, &mut app);
+        assert!(out2.drawn && out2.damaged > 0.0, "settle transition must commit a fresh layered frame");
+        assert!(app.layered_settled);
+        assert!(app.layered_settle_at.is_none());
+
+        // Frame 3: idle frame back to zero damage and no repaint
+        let out3 = ctx.frame(&mut target, &mut app);
+        assert_eq!(out3.damaged, 0.0, "post-settle idle frame must have 0 damaged pixels");
+        assert!(!out3.repaint, "post-settle idle frame must not keep repainting");
     }
 }
