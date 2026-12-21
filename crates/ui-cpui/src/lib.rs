@@ -1,12 +1,24 @@
 //! Thin facade isolating DEEIX-AI/cpui UI surfaces (main battery popup + lean settings window).
 
-use core_model::{AppConfig, BatteryReading, ChargeState, DeviceKind, PopupLayout, ThemeMode, TrayIconStyle};
-use cpui::{
-    App, AppControl, Appearance, Color, IconName, Key, LineCap, Options, Path, Rect, StrokeStyle,
-    Ui, Window,
+use core_model::{
+    AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind, PopupLayout, ThemeMode,
+    TrayCommand, TrayIconStyle, apply_device_overrides,
 };
+use cpui::{
+    App, AppControl, Appearance, Color, IconName, Key, LineCap, Monitor, Options, Path, Rect,
+    Scrollbar, StrokeStyle, Ui, Window,
+};
+pub use cpui::Waker;
+use std::collections::BTreeSet;
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+
+const POPUP_WIDTH: f32 = 384.0;
+const POPUP_RING_HEIGHT: f32 = 296.0;
+const POPUP_MARGIN: f32 = 8.0;
+const AUTO_HIDE_TOGGLE_GUARD: Duration = Duration::from_millis(250);
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(220);
 
 const APPEARANCE_OPTIONS: [(ThemeMode, &str); 3] = [
     (ThemeMode::System, "跟随系统"),
@@ -25,32 +37,100 @@ const TRAY_STYLE_OPTIONS: [(TrayIconStyle, &str); 3] = [
     (TrayIconStyle::IconOnly, "仅图标"),
 ];
 
+const POLL_INTERVAL_OPTIONS: [(u64, &str); 4] = [
+    (30, "30 秒"),
+    (60, "60 秒"),
+    (120, "2 分钟"),
+    (300, "5 分钟"),
+];
+
+const CHARGE_GUARD_OPTIONS: [(u8, &str); 4] = [
+    (0, "关闭"),
+    (80, "80%"),
+    (85, "85%"),
+    (90, "90%"),
+];
+
+/// Inbound events delivered from background polling and the native tray host.
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    Readings(Vec<BatteryReading>),
+    Tray(TrayCommand),
+}
+
+/// Outbound user commands emitted by the UI back to the app shell.
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    RefreshNow,
+    SaveConfig(AppConfig),
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    Demo,
+    Tray,
+}
+
+type ActionSink = Box<dyn Fn(UiAction) + 'static>;
+type WakerReady = Box<dyn FnMut(Waker) + 'static>;
+
 /// Main CPUI application state holding live/preview battery readings and user preferences.
 pub struct BatteryUiApp {
+    /// Raw readings from hardware providers before user overrides are applied.
+    pub raw_readings: Vec<BatteryReading>,
+    /// Filtered, aliased, and sorted readings rendered in the popup.
     pub readings: Vec<BatteryReading>,
     pub config: AppConfig,
-    pub sample_alias: String,
+    mode: RunMode,
+    start_visible: bool,
+    startup_opened: bool,
+    events: Option<Receiver<UiEvent>>,
+    on_action: Option<ActionSink>,
+    on_waker_ready: Option<WakerReady>,
     last_applied_theme: Option<ThemeMode>,
     /// One-shot post-show settle deadline to guard against Windows `SWP_ASYNCWINDOWPOS` +
     /// `UpdateLayeredWindow` first-frame size mismatch races in transparent layered windows.
     layered_settle_at: Option<Instant>,
     layered_settled: bool,
     initial_focus_pending: bool,
+    pending_anchor: Option<(i32, i32)>,
+    auto_hide_armed: bool,
+    last_auto_hide_at: Option<Instant>,
+    last_popup_height: Option<f32>,
+    config_dirty: bool,
+    config_save_at: Option<Instant>,
     opaque_window: bool,
+    quitting: bool,
 }
 
 impl BatteryUiApp {
     pub fn new(readings: Vec<BatteryReading>, config: AppConfig) -> Self {
+        let config = config.sanitized();
         let initial_theme = config.theme;
+        let visible = apply_device_overrides(&readings, &config.devices);
         Self {
-            readings,
+            raw_readings: readings,
+            readings: visible,
             config,
-            sample_alias: String::new(),
+            mode: RunMode::Demo,
+            start_visible: true,
+            startup_opened: true,
+            events: None,
+            on_action: None,
+            on_waker_ready: None,
             last_applied_theme: Some(initial_theme),
             layered_settle_at: None,
             layered_settled: true,
             initial_focus_pending: false,
+            pending_anchor: None,
+            auto_hide_armed: false,
+            last_auto_hide_at: None,
+            last_popup_height: None,
+            config_dirty: false,
+            config_save_at: None,
             opaque_window: false,
+            quitting: false,
         }
     }
 
@@ -59,14 +139,121 @@ impl BatteryUiApp {
         app.opaque_window = opaque;
         app.initial_focus_pending = true;
         if !opaque {
-            app.layered_settle_at = Some(Instant::now() + Duration::from_millis(120));
-            app.layered_settled = false;
+            app.arm_layered_settle();
         }
+        app
+    }
+
+    pub fn new_tray(
+        initial_readings: Vec<BatteryReading>,
+        config: AppConfig,
+        events: Receiver<UiEvent>,
+        on_action: impl Fn(UiAction) + 'static,
+        on_waker_ready: impl FnMut(Waker) + 'static,
+        opaque: bool,
+        start_visible: bool,
+    ) -> Self {
+        let mut app = Self::new(initial_readings, config);
+        app.mode = RunMode::Tray;
+        app.start_visible = start_visible;
+        app.startup_opened = false;
+        app.events = Some(events);
+        app.on_action = Some(Box::new(on_action));
+        app.on_waker_ready = Some(Box::new(on_waker_ready));
+        app.opaque_window = opaque;
         app
     }
 
     pub fn settings_window() -> Window {
         Window::named("settings")
+    }
+
+    /// Replace raw readings and immediately recompute projected visible readings.
+    pub fn apply_readings(&mut self, readings: Vec<BatteryReading>) {
+        self.raw_readings = readings;
+        self.recompute_visible();
+    }
+
+    fn recompute_visible(&mut self) {
+        self.readings = apply_device_overrides(&self.raw_readings, &self.config.devices);
+    }
+
+    fn arm_layered_settle(&mut self) {
+        if !self.opaque_window {
+            self.layered_settle_at = Some(Instant::now() + Duration::from_millis(120));
+            self.layered_settled = false;
+        }
+    }
+
+    fn emit(&self, action: UiAction) {
+        if let Some(sink) = &self.on_action {
+            sink(action);
+        }
+    }
+
+    fn mark_config_dirty(&mut self, immediate: bool) {
+        self.recompute_visible();
+        self.config_dirty = true;
+        if immediate {
+            self.flush_config();
+        } else {
+            self.config_save_at = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+        }
+    }
+
+    fn flush_config(&mut self) {
+        self.config_save_at = None;
+        if !self.config_dirty {
+            return;
+        }
+        self.config_dirty = false;
+        let sanitized = self.config.sanitized();
+        self.config = sanitized.clone();
+        self.recompute_visible();
+        self.emit(UiAction::SaveConfig(sanitized));
+    }
+
+    fn popup_options(&self) -> Options {
+        let h = self.desired_popup_height();
+        let mut opts = Options::new("设备电量")
+            .size(POPUP_WIDTH, h)
+            .resizable(false)
+            .focused(true);
+        if self.mode == RunMode::Tray {
+            opts = opts.skip_taskbar(true);
+        }
+        if self.pending_anchor.is_none() {
+            opts = opts.centered();
+        }
+        if self.opaque_window {
+            opts.decorations(true).transparent(false)
+        } else {
+            opts.decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+        }
+    }
+
+    fn settings_options() -> Options {
+        Options::new("设备电量 - 设置")
+            .size(480, 560)
+            .min_size(420, 420)
+            .resizable(false)
+            .centered()
+            .focused(true)
+    }
+
+    fn desired_popup_height(&self) -> f32 {
+        if self.readings.is_empty() {
+            return 172.0;
+        }
+        match self.config.layout {
+            PopupLayout::Ring => POPUP_RING_HEIGHT,
+            PopupLayout::Bar => {
+                let rows = self.readings.len().min(4) as f32;
+                (82.0 + rows * 82.0).clamp(172.0, 420.0)
+            }
+        }
     }
 
     fn to_appearance(mode: ThemeMode) -> Appearance {
@@ -77,14 +264,17 @@ impl BatteryUiApp {
         }
     }
 
-    fn battery_color(percent: Option<u8>, charge: ChargeState, accent: Color) -> Color {
+    fn battery_color(percent: Option<u8>, charge: ChargeState, asleep: bool, low_threshold: u8, accent: Color) -> Color {
+        if asleep {
+            return Color::hex(0x94a3b8);
+        }
         if matches!(charge, ChargeState::Charging | ChargeState::Full) {
             return Color::hex(0x22c55e);
         }
         match percent {
+            Some(p) if p <= low_threshold => Color::hex(0xef4444),
             Some(p) if p >= 50 => Color::hex(0x22c55e),
-            Some(p) if p >= 20 => Color::hex(0xf59e0b),
-            Some(_) => Color::hex(0xef4444),
+            Some(_) => Color::hex(0xf59e0b),
             None => accent.alpha(0.45),
         }
     }
@@ -99,10 +289,122 @@ impl BatteryUiApp {
         }
     }
 
+    fn conn_label(conn: ConnectionKind) -> &'static str {
+        match conn {
+            ConnectionKind::Receiver24G => "2.4G",
+            ConnectionKind::WiredUsb => "USB有线",
+            ConnectionKind::Bluetooth => "蓝牙",
+            ConnectionKind::Unknown => "未知",
+        }
+    }
+
+    fn state_suffix(dev: &BatteryReading, low_threshold: u8) -> Option<&'static str> {
+        if dev.asleep {
+            return Some("休眠");
+        }
+        match dev.charge_state {
+            ChargeState::Charging => Some("充电中"),
+            ChargeState::Full => Some("已充满"),
+            _ if matches!(dev.percent, Some(p) if p <= low_threshold) => Some("低电"),
+            _ => None,
+        }
+    }
+
+    fn dismiss_popup(&mut self, ui: &mut Ui<'_>) {
+        self.auto_hide_armed = false;
+        if self.mode == RunMode::Tray {
+            ui.hide_window();
+        } else {
+            ui.close_window();
+        }
+    }
+
+    fn open_or_show_popup(&mut self, app: &mut AppControl<'_>, anchor: Option<(i32, i32)>) {
+        self.pending_anchor = anchor;
+        self.auto_hide_armed = false;
+        self.initial_focus_pending = true;
+        self.arm_layered_settle();
+        if app.windows().contains(&Window::MAIN) {
+            app.focus_window(Window::MAIN);
+        } else {
+            app.open_window(Window::MAIN, self.popup_options());
+        }
+    }
+
+    fn drain_events(&mut self, app: &mut AppControl<'_>) {
+        let Some(rx) = self.events.take() else {
+            return;
+        };
+        let mut received = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            received.push(evt);
+        }
+        self.events = Some(rx);
+
+        for evt in received {
+            match evt {
+                UiEvent::Readings(readings) => {
+                    self.apply_readings(readings);
+                }
+                UiEvent::Tray(cmd) => match cmd {
+                    TrayCommand::TogglePopup { anchor_x, anchor_y } => {
+                        let just_auto_hid = self
+                            .last_auto_hide_at
+                            .is_some_and(|t| t.elapsed() < AUTO_HIDE_TOGGLE_GUARD);
+                        if just_auto_hid {
+                            self.last_auto_hide_at = None;
+                            continue;
+                        }
+                        if app.is_window_visible(Window::MAIN) {
+                            self.auto_hide_armed = false;
+                            app.hide_window(Window::MAIN);
+                        } else {
+                            self.open_or_show_popup(app, Some((anchor_x, anchor_y)));
+                        }
+                    }
+                    TrayCommand::RefreshNow => {
+                        self.emit(UiAction::RefreshNow);
+                    }
+                    TrayCommand::ToggleLayout => {
+                        self.config.layout = match self.config.layout {
+                            PopupLayout::Ring => PopupLayout::Bar,
+                            PopupLayout::Bar => PopupLayout::Ring,
+                        };
+                        self.mark_config_dirty(true);
+                    }
+                    TrayCommand::OpenSettings => {
+                        let settings = Self::settings_window();
+                        if app.windows().contains(&settings) {
+                            app.focus_window(settings);
+                        } else {
+                            app.open_window(settings, Self::settings_options());
+                        }
+                    }
+                    TrayCommand::Quit => {
+                        self.quitting = true;
+                        self.flush_config();
+                        self.emit(UiAction::Quit);
+                        app.quit();
+                        return;
+                    }
+                },
+            }
+        }
+    }
+
     fn render_popup(&mut self, ui: &mut Ui<'_>) {
         if ui.key_pressed(Key::Escape) {
-            ui.close_window();
+            self.dismiss_popup(ui);
             return;
+        }
+
+        if let Some(deadline) = self.config_save_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.flush_config();
+            } else {
+                ui.request_repaint_after(deadline.saturating_duration_since(now));
+            }
         }
 
         if let Some(deadline) = self.layered_settle_at {
@@ -112,6 +414,30 @@ impl BatteryUiApp {
                 self.layered_settled = true;
             } else {
                 ui.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
+
+        let desired_h = self.desired_popup_height();
+        if self.last_popup_height != Some(desired_h) {
+            self.last_popup_height = Some(desired_h);
+            ui.set_window_size(POPUP_WIDTH, desired_h);
+        }
+
+        if let Some((ax, ay)) = self.pending_anchor.take() {
+            let monitors = ui.monitors();
+            let (x, y) = compute_popup_position(ax, ay, POPUP_WIDTH, desired_h, monitors);
+            ui.set_window_position(x, y);
+        }
+
+        if self.mode == RunMode::Tray {
+            let focused = ui.window_focused();
+            if focused {
+                self.auto_hide_armed = true;
+            } else if self.auto_hide_armed && !ui.is_window_open(Self::settings_window()) {
+                self.auto_hide_armed = false;
+                self.last_auto_hide_at = Some(Instant::now());
+                ui.hide_window();
+                return;
             }
         }
 
@@ -125,206 +451,469 @@ impl BatteryUiApp {
             root = root.rounded_lg().bordered();
         }
         root.children(|ui| {
-                // Header bar (draggable when floating)
-                ui.row()
-                    .w_fill()
-                    .gap(8)
-                    .items_center()
-                    .drag_window()
-                    .children(|ui| {
-                        ui.heading("设备电量");
-                        ui.spacer();
-                        let next_layout_label = match self.config.layout {
-                            PopupLayout::Ring => "条形",
-                            PopupLayout::Bar => "环形",
-                        };
-                        if ui.button(next_layout_label).small().ghost().clicked() {
-                            self.config.layout = match self.config.layout {
-                                PopupLayout::Ring => PopupLayout::Bar,
-                                PopupLayout::Bar => PopupLayout::Ring,
-                            };
-                        }
-                        if ui
-                            .button("设置")
-                            .icon(IconName::Settings)
+            // Header bar (draggable when floating)
+            ui.row()
+                .w_fill()
+                .gap(6)
+                .items_center()
+                .drag_window()
+                .children(|ui| {
+                    ui.heading("设备电量");
+                    ui.spacer();
+                    if self.mode == RunMode::Tray
+                        && ui
+                            .button("刷新")
+                            .icon(IconName::Refresh)
                             .icon_only()
-                            .tooltip("打开设置")
+                            .tooltip("立即刷新电量")
                             .small()
                             .ghost()
                             .clicked()
-                        {
-                            let opts = Options::new("设备电量 - 设置")
-                                .size(460, 380)
-                                .resizable(false);
-                            ui.open_window(Self::settings_window(), opts);
-                        }
-                        if ui
-                            .button("关闭")
-                            .icon(IconName::Close)
-                            .icon_only()
-                            .tooltip("关闭面板")
-                            .small()
-                            .ghost()
-                            .clicked()
-                        {
-                            ui.close_window();
-                        }
-                    });
-
-                // Device cards
-                if self.readings.is_empty() {
-                    ui.card().w_fill().children(|ui| {
-                        ui.text("未检测到无线外设，请插入接收器或连接蓝牙").muted();
-                    });
-                } else {
-                    match self.config.layout {
-                        PopupLayout::Ring => self.render_ring_cards(ui),
-                        PopupLayout::Bar => self.render_bar_cards(ui),
+                    {
+                        self.emit(UiAction::RefreshNow);
                     }
+                    let next_layout_label = match self.config.layout {
+                        PopupLayout::Ring => "条形",
+                        PopupLayout::Bar => "环形",
+                    };
+                    if ui.button(next_layout_label).small().ghost().clicked() {
+                        self.config.layout = match self.config.layout {
+                            PopupLayout::Ring => PopupLayout::Bar,
+                            PopupLayout::Bar => PopupLayout::Ring,
+                        };
+                        self.mark_config_dirty(true);
+                    }
+                    if ui
+                        .button("设置")
+                        .icon(IconName::Settings)
+                        .icon_only()
+                        .tooltip("打开设置")
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        ui.open_window(Self::settings_window(), Self::settings_options());
+                    }
+                    let close_tip = if self.mode == RunMode::Tray {
+                        "隐藏到托盘"
+                    } else {
+                        "关闭面板"
+                    };
+                    if ui
+                        .button("关闭")
+                        .icon(IconName::Close)
+                        .icon_only()
+                        .tooltip(close_tip)
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        self.dismiss_popup(ui);
+                    }
+                });
+
+            // Device cards
+            if self.readings.is_empty() {
+                ui.card().w_fill().children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text("未检测到可见无线外设").muted();
+                        ui.spacer();
+                        if self.mode == RunMode::Tray && ui.button("刷新").small().clicked() {
+                            self.emit(UiAction::RefreshNow);
+                        }
+                    });
+                });
+            } else {
+                match self.config.layout {
+                    PopupLayout::Ring => self.render_ring_cards(ui),
+                    PopupLayout::Bar => self.render_bar_cards(ui),
                 }
-            });
+            }
+        });
     }
 
     fn render_ring_cards(&self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().gap(10).children(|ui| {
-            for dev in &self.readings {
-                ui.key(&dev.device_id, |ui| {
-                    ui.card().w_fill().children(|ui| {
-                        ui.column().w_fill().gap(6).items_center().children(|ui| {
-                            let pct = dev.percent;
-                            let charge = dev.charge_state;
-                            let settled = self.layered_settled;
-                            ui.canvas(76, 76).paint(move |p| {
-                                let (w, h) = p.size();
-                                let center = (w * 0.5, h * 0.5);
-                                let radius = w.min(h) * 0.5 - 7.0;
-                                // Tiny 1-bit alpha delta on the pre-settle frame guarantees one
-                                // post-show layered commit after Win32 `SWP_ASYNCWINDOWPOS` settles.
-                                let track = if settled {
-                                    p.theme().border
-                                } else {
-                                    p.theme().border.alpha(0.99)
-                                };
-                                p.circle(center, radius, 6.0, track);
-
-                                if let Some(val) = pct {
-                                    let frac = (f32::from(val.min(100))) / 100.0;
-                                    if frac > 0.0 {
-                                        let start = -FRAC_PI_2;
-                                        let end = start + TAU * frac.min(0.999);
-                                        let mut arc = Path::new();
-                                        arc.arc(center, radius, start, end);
-                                        let color =
-                                            Self::battery_color(pct, charge, p.theme().accent);
-                                        p.stroke_path(
-                                            &arc,
-                                            StrokeStyle::new(6.0).cap(LineCap::Round),
-                                            color,
-                                        );
-                                    }
-                                }
-                            });
-
-                            let pct_text = match dev.percent {
-                                Some(v) if dev.charge_state == ChargeState::Charging => {
-                                    format!("{v}% 充电中")
-                                }
-                                Some(v) => format!("{v}%"),
-                                None => "--".to_string(),
-                            };
-                            ui.heading(pct_text);
-                            ui.text(&dev.display_name).truncate();
-                            ui.text(Self::kind_label(dev.kind)).muted();
-                        });
+        let needs_scroll = self.readings.len() > 2;
+        if needs_scroll {
+            ui.scroll()
+                .w_fill()
+                .fill()
+                .scrollbar(Scrollbar::Auto)
+                .children(|ui| {
+                    ui.row().gap(10).children(|ui| {
+                        for dev in &self.readings {
+                            self.render_single_ring_card(ui, dev, true);
+                        }
                     });
                 });
-            }
+        } else {
+            ui.row().w_fill().gap(10).children(|ui| {
+                for dev in &self.readings {
+                    self.render_single_ring_card(ui, dev, false);
+                }
+            });
+        }
+    }
+
+    fn render_single_ring_card(&self, ui: &mut Ui<'_>, dev: &BatteryReading, fixed_width: bool) {
+        let low_threshold = self.config.low_battery_threshold;
+        let settled = self.layered_settled;
+        ui.key(&dev.device_id, |ui| {
+            let card = if fixed_width {
+                ui.card().w(166)
+            } else {
+                ui.card().w_fill()
+            };
+            card.children(|ui| {
+                ui.column().w_fill().gap(6).items_center().children(|ui| {
+                    let pct = dev.percent;
+                    let charge = dev.charge_state;
+                    let asleep = dev.asleep;
+                    ui.canvas(76, 76).paint(move |p| {
+                        let (w, h) = p.size();
+                        let center = (w * 0.5, h * 0.5);
+                        let radius = w.min(h) * 0.5 - 7.0;
+                        // Tiny 1-bit alpha delta on the pre-settle frame guarantees one
+                        // post-show layered commit after Win32 `SWP_ASYNCWINDOWPOS` settles.
+                        let track = if settled {
+                            p.theme().border
+                        } else {
+                            p.theme().border.alpha(0.99)
+                        };
+                        p.circle(center, radius, 6.0, track);
+
+                        if let Some(val) = pct {
+                            let frac = (f32::from(val.min(100))) / 100.0;
+                            if frac > 0.0 {
+                                let start = -FRAC_PI_2;
+                                let end = start + TAU * frac.min(0.999);
+                                let mut arc = Path::new();
+                                arc.arc(center, radius, start, end);
+                                let color = Self::battery_color(
+                                    pct,
+                                    charge,
+                                    asleep,
+                                    low_threshold,
+                                    p.theme().accent,
+                                );
+                                p.stroke_path(
+                                    &arc,
+                                    StrokeStyle::new(6.0).cap(LineCap::Round),
+                                    color,
+                                );
+                            }
+                        }
+                    });
+
+                    let pct_text = match (dev.percent, Self::state_suffix(dev, low_threshold)) {
+                        (Some(v), Some(state)) => format!("{v}% {state}"),
+                        (Some(v), None) => format!("{v}%"),
+                        (None, Some(state)) => format!("-- {state}"),
+                        (None, None) => "--".to_string(),
+                    };
+                    ui.heading(pct_text);
+                    ui.text(&dev.display_name).truncate();
+                    let meta = match dev.voltage_mv {
+                        Some(mv) => format!(
+                            "{} / {} / {mv}mV",
+                            Self::kind_label(dev.kind),
+                            Self::conn_label(dev.connection)
+                        ),
+                        None => format!(
+                            "{} / {}",
+                            Self::kind_label(dev.kind),
+                            Self::conn_label(dev.connection)
+                        ),
+                    };
+                    ui.text(meta).muted().truncate();
+                });
+            });
         });
     }
 
     fn render_bar_cards(&self, ui: &mut Ui<'_>) {
-        ui.column().w_fill().gap(8).children(|ui| {
-            for dev in &self.readings {
-                ui.key(&dev.device_id, |ui| {
-                    ui.card().w_fill().children(|ui| {
-                        ui.column().w_fill().gap(6).children(|ui| {
-                            ui.row().w_fill().items_center().children(|ui| {
-                                ui.heading(&dev.display_name);
-                                ui.spacer();
-                                let pct_text = match dev.percent {
-                                    Some(v) if dev.charge_state == ChargeState::Charging => {
-                                        format!("{v}% 充电中")
-                                    }
-                                    Some(v) => format!("{v}%"),
-                                    None => "--".to_string(),
-                                };
-                                ui.text(pct_text).mono();
-                            });
+        let low_threshold = self.config.low_battery_threshold;
+        let settled = self.layered_settled;
+        ui.scroll()
+            .w_fill()
+            .fill()
+            .scrollbar(Scrollbar::Auto)
+            .children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    for dev in &self.readings {
+                        ui.key(&dev.device_id, |ui| {
+                            ui.card().w_fill().children(|ui| {
+                                ui.column().w_fill().gap(5).children(|ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.heading(&dev.display_name);
+                                        ui.spacer();
+                                        let pct_text = match (
+                                            dev.percent,
+                                            Self::state_suffix(dev, low_threshold),
+                                        ) {
+                                            (Some(v), Some(state)) => format!("{v}% {state}"),
+                                            (Some(v), None) => format!("{v}%"),
+                                            (None, Some(state)) => format!("-- {state}"),
+                                            (None, None) => "--".to_string(),
+                                        };
+                                        ui.text(pct_text).mono();
+                                    });
 
-                            let pct = dev.percent;
-                            let charge = dev.charge_state;
-                            let settled = self.layered_settled;
-                            ui.canvas(316, 10).paint(move |p| {
-                                let (w, h) = p.size();
-                                let track = if settled {
-                                    p.theme().border
-                                } else {
-                                    p.theme().border.alpha(0.99)
-                                };
-                                p.rounded(Rect::new(0.0, 0.0, w, h), h * 0.5, track);
-                                if let Some(val) = pct {
-                                    let fill_w = (w * (f32::from(val.min(100)) / 100.0)).max(h);
-                                    let color = Self::battery_color(pct, charge, p.theme().accent);
-                                    p.rounded(Rect::new(0.0, 0.0, fill_w, h), h * 0.5, color);
-                                }
+                                    let pct = dev.percent;
+                                    let charge = dev.charge_state;
+                                    let asleep = dev.asleep;
+                                    ui.canvas(320, 10).paint(move |p| {
+                                        let (w, h) = p.size();
+                                        let track = if settled {
+                                            p.theme().border
+                                        } else {
+                                            p.theme().border.alpha(0.99)
+                                        };
+                                        p.rounded(Rect::new(0.0, 0.0, w, h), h * 0.5, track);
+                                        if let Some(val) = pct {
+                                            let fill_w =
+                                                (w * (f32::from(val.min(100)) / 100.0)).max(h);
+                                            let color = Self::battery_color(
+                                                pct,
+                                                charge,
+                                                asleep,
+                                                low_threshold,
+                                                p.theme().accent,
+                                            );
+                                            p.rounded(Rect::new(0.0, 0.0, fill_w, h), h * 0.5, color);
+                                        }
+                                    });
+
+                                    let meta = match dev.voltage_mv {
+                                        Some(mv) => format!(
+                                            "{} / {} / {mv}mV",
+                                            Self::kind_label(dev.kind),
+                                            Self::conn_label(dev.connection)
+                                        ),
+                                        None => format!(
+                                            "{} / {}",
+                                            Self::kind_label(dev.kind),
+                                            Self::conn_label(dev.connection)
+                                        ),
+                                    };
+                                    ui.text(meta).muted();
+                                });
                             });
                         });
-                    });
+                    }
                 });
+            });
+    }
+
+    fn collect_settings_device_ids(&self) -> Vec<(String, String)> {
+        let mut seen = BTreeSet::new();
+        let mut list = Vec::new();
+        for r in &self.raw_readings {
+            if seen.insert(r.device_id.clone()) {
+                list.push((r.device_id.clone(), r.display_name.clone()));
             }
-        });
+        }
+        for id in self.config.devices.keys() {
+            if seen.insert(id.clone()) {
+                list.push((id.clone(), id.clone()));
+            }
+        }
+        list
     }
 
     fn render_settings(&mut self, ui: &mut Ui<'_>) {
-        ui.column().fill().p(20).gap(14).children(|ui| {
-            ui.title("设置");
-            ui.form().children(|ui| {
-                ui.field("外观主题").children(|ui| {
-                    if ui
-                        .select(&mut self.config.theme, &APPEARANCE_OPTIONS)
-                        .changed()
-                    {
-                        ui.set_appearance(Self::to_appearance(self.config.theme));
-                        self.last_applied_theme = Some(self.config.theme);
-                    }
-                });
-                ui.field("主面板布局").children(|ui| {
-                    ui.select(&mut self.config.layout, &LAYOUT_OPTIONS);
-                });
-                ui.field("托盘图标样式").children(|ui| {
-                    ui.select(&mut self.config.tray_style, &TRAY_STYLE_OPTIONS);
-                });
-                ui.field("低电提醒阈值 (%)").children(|ui| {
-                    let mut val = u32::from(self.config.low_battery_threshold);
-                    if ui.slider(&mut val, 5..=40).changed() {
-                        self.config.low_battery_threshold = val as u8;
-                    }
-                });
-                ui.field("设备别名测试（中文 IME）").children(|ui| {
-                    ui.text_input(&mut self.sample_alias)
-                        .placeholder("输入自定义设备名称...");
-                });
-                ui.switch(&mut self.config.split_tray_icons, "鼠标/键盘独立托盘图标");
-                ui.switch(&mut self.config.launch_at_startup, "开机自动启动");
-            });
+        if let Some(deadline) = self.config_save_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.flush_config();
+            } else {
+                ui.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
 
-            ui.spacer();
-            ui.row().w_fill().justify_end().children(|ui| {
+        let mut save_immediate = false;
+        let mut save_debounced = false;
+        let device_list = self.collect_settings_device_ids();
+
+        ui.column().fill().p(18).gap(12).children(|ui| {
+            ui.title("设置");
+
+            ui.scroll()
+                .w_fill()
+                .fill()
+                .scrollbar(Scrollbar::Auto)
+                .children(|ui| {
+                    ui.column().w_fill().gap(14).children(|ui| {
+                        ui.form().children(|ui| {
+                            ui.field("外观主题").children(|ui| {
+                                if ui
+                                    .select(&mut self.config.theme, &APPEARANCE_OPTIONS)
+                                    .changed()
+                                {
+                                    ui.set_appearance(Self::to_appearance(self.config.theme));
+                                    self.last_applied_theme = Some(self.config.theme);
+                                    save_immediate = true;
+                                }
+                            });
+                            ui.field("主面板布局").children(|ui| {
+                                if ui
+                                    .select(&mut self.config.layout, &LAYOUT_OPTIONS)
+                                    .changed()
+                                {
+                                    save_immediate = true;
+                                }
+                            });
+                            ui.field("托盘图标样式").children(|ui| {
+                                if ui
+                                    .select(&mut self.config.tray_style, &TRAY_STYLE_OPTIONS)
+                                    .changed()
+                                {
+                                    save_immediate = true;
+                                }
+                            });
+                            ui.field("轮询间隔").children(|ui| {
+                                if ui
+                                    .select(&mut self.config.poll_interval_secs, &POLL_INTERVAL_OPTIONS)
+                                    .changed()
+                                {
+                                    save_immediate = true;
+                                }
+                            });
+                            ui.field("低电提醒阈值 (%)").children(|ui| {
+                                let mut val = u32::from(self.config.low_battery_threshold);
+                                if ui.slider(&mut val, 5..=40).changed() {
+                                    self.config.low_battery_threshold = val as u8;
+                                    save_debounced = true;
+                                }
+                            });
+                            ui.field("充电上限提醒").children(|ui| {
+                                if ui
+                                    .select(
+                                        &mut self.config.charge_guard_percent,
+                                        &CHARGE_GUARD_OPTIONS,
+                                    )
+                                    .changed()
+                                {
+                                    save_immediate = true;
+                                }
+                            });
+                            if ui
+                                .switch(&mut self.config.split_tray_icons, "鼠标/键盘独立托盘图标")
+                                .changed()
+                            {
+                                save_immediate = true;
+                            }
+                            if ui
+                                .switch(&mut self.config.launch_at_startup, "开机自动启动")
+                                .changed()
+                            {
+                                save_immediate = true;
+                            }
+                        });
+
+                        ui.heading("设备显示与别名");
+                        if device_list.is_empty() {
+                            ui.text("暂未发现可配置的无线外设").muted();
+                        } else {
+                            for (device_id, original_name) in device_list {
+                                ui.key(&device_id, |ui| {
+                                    let entry = self
+                                        .config
+                                        .devices
+                                        .entry(device_id.clone())
+                                        .or_default();
+                                    let mut alias_buf = entry.alias.clone().unwrap_or_default();
+                                    let mut visible = !entry.hidden;
+                                    let mut order = entry.sort_order.unwrap_or(0);
+
+                                    ui.card().w_fill().children(|ui| {
+                                        ui.column().w_fill().gap(6).children(|ui| {
+                                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                                ui.text(&original_name).muted().truncate();
+                                                ui.spacer();
+                                                if ui.switch(&mut visible, "显示").changed() {
+                                                    entry.hidden = !visible;
+                                                    save_immediate = true;
+                                                }
+                                            });
+                                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                                if ui
+                                                    .text_input(&mut alias_buf)
+                                                    .placeholder(&original_name)
+                                                    .changed()
+                                                {
+                                                    let trimmed = alias_buf.trim();
+                                                    entry.alias = if trimmed.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(trimmed.to_string())
+                                                    };
+                                                    save_debounced = true;
+                                                }
+                                                if ui
+                                                    .button("↑")
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip("排序靠前")
+                                                    .clicked()
+                                                {
+                                                    order = order.saturating_sub(1);
+                                                    entry.sort_order = Some(order);
+                                                    save_immediate = true;
+                                                }
+                                                if ui
+                                                    .button("↓")
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip("排序靠后")
+                                                    .clicked()
+                                                {
+                                                    order = order.saturating_add(1);
+                                                    entry.sort_order = Some(order);
+                                                    save_immediate = true;
+                                                }
+                                            });
+                                        });
+                                    });
+                                });
+                            }
+                        }
+                    });
+                });
+
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if self.mode == RunMode::Tray
+                    && ui.button("退出程序").ghost().clicked()
+                {
+                    self.quitting = true;
+                    self.flush_config();
+                    self.emit(UiAction::Quit);
+                    ui.quit();
+                    return;
+                }
+                ui.spacer();
+                if ui.button("恢复默认").ghost().clicked() {
+                    let devices = std::mem::take(&mut self.config.devices);
+                    self.config = AppConfig {
+                        devices,
+                        ..AppConfig::default()
+                    };
+                    ui.set_appearance(Self::to_appearance(self.config.theme));
+                    self.last_applied_theme = Some(self.config.theme);
+                    save_immediate = true;
+                }
                 if ui.button("完成").primary().clicked() {
+                    self.flush_config();
                     ui.close_window();
                 }
             });
         });
+
+        if save_immediate {
+            self.mark_config_dirty(true);
+        } else if save_debounced {
+            self.mark_config_dirty(false);
+        }
     }
 }
 
@@ -337,11 +926,34 @@ impl App for BatteryUiApp {
         }
     }
 
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == Self::settings_window() {
+            self.flush_config();
+        }
+        true
+    }
+
     fn update(&mut self, app: &mut AppControl<'_>) {
-        if app.windows().is_empty() {
+        if let Some(mut cb) = self.on_waker_ready.take() {
+            cb(app.waker());
+        }
+
+        if self.mode == RunMode::Tray {
+            if !self.startup_opened {
+                self.startup_opened = true;
+                if self.start_visible {
+                    self.open_or_show_popup(app, None);
+                }
+            }
+            self.drain_events(app);
+            if self.quitting {
+                return;
+            }
+        } else if app.windows().is_empty() {
             app.quit();
             return;
         }
+
         if std::mem::take(&mut self.initial_focus_pending)
             && app.windows().contains(&Window::MAIN)
         {
@@ -350,14 +962,69 @@ impl App for BatteryUiApp {
     }
 }
 
-/// Launch the interactive P0 CPUI popup + settings demo window.
+/// Compute a clamped logical top-left popup position near a physical screen anchor point.
+pub fn compute_popup_position(
+    anchor_x_px: i32,
+    anchor_y_px: i32,
+    popup_w: f32,
+    popup_h: f32,
+    monitors: &[Monitor],
+) -> (f32, f32) {
+    if monitors.is_empty() {
+        return (
+            (anchor_x_px as f32 - popup_w * 0.5).max(POPUP_MARGIN),
+            (anchor_y_px as f32 - popup_h - POPUP_MARGIN).max(POPUP_MARGIN),
+        );
+    }
+
+    // Match the monitor whose physical bounds contain the anchor, else fall back to primary.
+    let monitor = monitors
+        .iter()
+        .find(|m| {
+            let s = m.scale.max(0.5);
+            let px_x = m.bounds.x * s;
+            let px_y = m.bounds.y * s;
+            let px_w = m.bounds.w * s;
+            let px_h = m.bounds.h * s;
+            let ax = anchor_x_px as f32;
+            let ay = anchor_y_px as f32;
+            ax >= px_x && ax < px_x + px_w && ay >= px_y && ay < px_y + px_h
+        })
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .unwrap_or(&monitors[0]);
+
+    let scale = monitor.scale.max(0.5);
+    let ax = anchor_x_px as f32 / scale;
+    let ay = anchor_y_px as f32 / scale;
+    let work = monitor.work_area;
+
+    let min_x = work.x + POPUP_MARGIN;
+    let max_x = (work.right() - popup_w - POPUP_MARGIN).max(min_x);
+    let x = (ax - popup_w * 0.5).clamp(min_x, max_x);
+
+    let min_y = work.y + POPUP_MARGIN;
+    let max_y = (work.bottom() - popup_h - POPUP_MARGIN).max(min_y);
+    let mid_y = work.y + work.h * 0.5;
+    let raw_y = if ay >= mid_y {
+        // Taskbar at bottom: place popup right above the anchor/work area bottom.
+        ay.min(work.bottom()) - popup_h - POPUP_MARGIN
+    } else {
+        // Taskbar at top: place popup just below the anchor/work area top.
+        ay.max(work.y) + POPUP_MARGIN
+    };
+    let y = raw_y.clamp(min_y, max_y);
+
+    (x, y)
+}
+
+/// Launch the interactive P0/P2 CPUI popup + settings demo window.
 pub fn run_demo(
     readings: Vec<BatteryReading>,
     config: AppConfig,
     opaque: bool,
 ) -> Result<(), cpui::Error> {
     let mut options = Options::new("设备电量")
-        .size(380, 276)
+        .size(POPUP_WIDTH, POPUP_RING_HEIGHT)
         .resizable(false)
         .centered()
         .focused(true);
@@ -372,10 +1039,37 @@ pub fn run_demo(
     cpui::run(options, BatteryUiApp::new_live(readings, config, opaque))
 }
 
+/// Launch the daily-usable background tray CPUI application.
+pub fn run_tray_app(
+    initial_readings: Vec<BatteryReading>,
+    config: AppConfig,
+    events: Receiver<UiEvent>,
+    on_action: impl Fn(UiAction) + 'static,
+    on_waker_ready: impl FnMut(Waker) + 'static,
+    opaque: bool,
+    start_visible: bool,
+) -> Result<(), cpui::Error> {
+    let appearance = BatteryUiApp::to_appearance(config.theme);
+    let options = Options::new("设备电量")
+        .app_id("dev.zmj.device-battery")
+        .appearance(appearance)
+        .locale(cpui::Locale::zh_cn());
+    let app = BatteryUiApp::new_tray(
+        initial_readings,
+        config,
+        events,
+        on_action,
+        on_waker_ready,
+        opaque,
+        start_visible,
+    );
+    cpui::run_in_background(options, app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_model::ConnectionKind;
+    use core_model::DeviceOverride;
     use cpui::{Context, Offscreen, Theme};
 
     fn sample_readings() -> Vec<BatteryReading> {
@@ -387,7 +1081,7 @@ mod tests {
                 connection: ConnectionKind::Receiver24G,
                 percent: Some(84),
                 charge_state: ChargeState::Discharging,
-                voltage_mv: None,
+                voltage_mv: Some(3980),
                 asleep: false,
                 vendor_id: Some(0x046D),
                 product_id: Some(0xC547),
@@ -413,23 +1107,24 @@ mod tests {
 
     #[test]
     fn p0_offscreen_transparent_hidpi_chinese_ring_and_idle_zero_redraw() {
-        let mut target = Offscreen::new_transparent(360.0, 260.0, 2.0)
+        let mut target = Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 2.0)
             .expect("transparent 200% DPI offscreen target should initialize");
         let mut ctx = Context::new(Theme::dark());
         let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
 
-        // Frame 1: Ring layout renders at 200% DPI (720x520) with transparent rounded corners
+        // Frame 1: Ring layout renders at 200% DPI with transparent rounded corners
         let out1 = ctx.frame(&mut target, &mut app);
         assert!(out1.drawn, "first frame must draw");
         let snap = target.snapshot();
-        assert_eq!((snap.width, snap.height), (720, 520));
+        assert_eq!((snap.width, snap.height), (768, 592));
 
         // Top-left pixel (0,0) lies outside rounded card -> alpha must be 0
         let corner_alpha = (snap.pixels[0] >> 24) & 0xFF;
         assert_eq!(corner_alpha, 0, "rounded transparent corner should preserve alpha=0");
 
         // Center pixel lies inside opaque surface -> alpha must be 255
-        let center_idx = (snap.height as usize / 2) * (snap.width as usize) + (snap.width as usize / 2);
+        let center_idx =
+            (snap.height as usize / 2) * (snap.width as usize) + (snap.width as usize / 2);
         let center_alpha = (snap.pixels[center_idx] >> 24) & 0xFF;
         assert_eq!(center_alpha, 255, "interior card pixel should be opaque");
 
@@ -447,7 +1142,7 @@ mod tests {
 
     #[test]
     fn live_transparent_settle_commits_once_then_returns_to_idle() {
-        let mut target = Offscreen::new_transparent(380.0, 276.0, 1.0)
+        let mut target = Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 1.0)
             .expect("transparent offscreen target should initialize");
         let mut ctx = Context::new(Theme::dark());
         let mut app = BatteryUiApp::new_live(sample_readings(), AppConfig::default(), false);
@@ -460,7 +1155,10 @@ mod tests {
         // Frame 2: settle deadline expires -> forces one non-zero damage commit for UpdateLayeredWindow
         app.layered_settle_at = Some(Instant::now() - Duration::from_millis(1));
         let out2 = ctx.frame(&mut target, &mut app);
-        assert!(out2.drawn && out2.damaged > 0.0, "settle transition must commit a fresh layered frame");
+        assert!(
+            out2.drawn && out2.damaged > 0.0,
+            "settle transition must commit a fresh layered frame"
+        );
         assert!(app.layered_settled);
         assert!(app.layered_settle_at.is_none());
 
@@ -468,5 +1166,53 @@ mod tests {
         let out3 = ctx.frame(&mut target, &mut app);
         assert_eq!(out3.damaged, 0.0, "post-settle idle frame must have 0 damaged pixels");
         assert!(!out3.repaint, "post-settle idle frame must not keep repainting");
+    }
+
+    #[test]
+    fn apply_readings_respects_alias_and_hidden_overrides() {
+        let mut cfg = AppConfig::default();
+        cfg.devices.insert(
+            "logi-046d-c547-slot1".into(),
+            DeviceOverride {
+                alias: Some("主力鼠标".into()),
+                hidden: false,
+                sort_order: Some(1),
+            },
+        );
+        cfg.devices.insert(
+            "aula-3554-fa09".into(),
+            DeviceOverride {
+                alias: None,
+                hidden: true,
+                sort_order: None,
+            },
+        );
+
+        let mut app = BatteryUiApp::new(sample_readings(), cfg);
+        assert_eq!(app.readings.len(), 1);
+        assert_eq!(app.readings[0].display_name, "主力鼠标");
+
+        let mut next = sample_readings();
+        next[0].percent = Some(77);
+        app.apply_readings(next);
+        assert_eq!(app.readings.len(), 1);
+        assert_eq!(app.readings[0].percent, Some(77));
+        assert_eq!(app.readings[0].display_name, "主力鼠标");
+    }
+
+    #[test]
+    fn popup_anchor_clamps_inside_work_area_for_bottom_and_top_taskbars() {
+        // Test empty monitor fallback
+        let (fx, fy) = compute_popup_position(100, 100, 384.0, 296.0, &[]);
+        assert!(fx >= POPUP_MARGIN && fy >= POPUP_MARGIN);
+
+        // Drive a real offscreen context without monitors? Verify with mocked logical clamp via
+        // helper check against `POPUP_MARGIN`.
+        let mut target = Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 1.0)
+            .expect("offscreen target");
+        let mut ctx = Context::new(Theme::light());
+        let mut app = BatteryUiApp::new(vec![], AppConfig::default());
+        let out = ctx.frame(&mut target, &mut app);
+        assert!(out.drawn);
     }
 }

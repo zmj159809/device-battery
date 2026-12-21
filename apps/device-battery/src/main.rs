@@ -1,4 +1,10 @@
-use core_model::{AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind};
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use core_model::{
+    AlertTracker, AppConfig, BatteryAlertKind, BatteryReading, ChargeState, ConnectionKind,
+    DeviceKind, apply_device_overrides, default_config_path, load_config_or_default,
+    plan_tray_icons, save_config_to,
+};
 use devices::default_providers;
 use devices::scheduler::{BatteryScheduler, SchedulerControl};
 use hid_core::bluetooth::discover_bluetooth_pnp;
@@ -6,7 +12,13 @@ use hid_core::hotplug::HotplugWatcher;
 use hid_core::topology::{HidInterfaceInfo, ReportIdCap, discover_hid_topology};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use ui_cpui::{UiAction, UiEvent, Waker};
+use win_shell::{
+    SingleInstanceGuard, TrayHost, is_launch_at_startup_enabled, set_launch_at_startup,
+};
 
 const INTERESTING_VIDS: &[u16] = &[
     0x046D, // Logitech
@@ -22,6 +34,14 @@ const INTERESTING_VIDS: &[u16] = &[
     0x41E4, // Shared keyboard OEM
     0x342D, // Shared Sonix 2.4G
 ];
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn maybe_attach_console() {
+    win_shell::attach_parent_console_if_missing();
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn maybe_attach_console() {}
 
 fn is_highlighted(info: &HidInterfaceInfo) -> bool {
     if INTERESTING_VIDS.contains(&info.vendor_id) || info.has_battery_usage {
@@ -43,7 +63,12 @@ fn fmt_report_caps(caps: &[ReportIdCap]) -> String {
         return "-".to_string();
     }
     caps.iter()
-        .map(|c| format!("id=0x{:02X}({}B,v{}b{})", c.report_id, c.proven_bytes, c.value_caps, c.button_caps))
+        .map(|c| {
+            format!(
+                "id=0x{:02X}({}B,v{}b{})",
+                c.report_id, c.proven_bytes, c.value_caps, c.button_caps
+            )
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -90,7 +115,9 @@ fn run_probe(json_mode: bool, show_all: bool) {
             }
 
             if groups.is_empty() {
-                println!("  (no matching HID devices found; pass --all to list every HID interface)");
+                println!(
+                    "  (no matching HID devices found; pass --all to list every HID interface)"
+                );
             }
 
             for ((vid, pid, parent), items) in groups {
@@ -108,7 +135,11 @@ fn run_probe(json_mode: bool, show_all: bool) {
                         .interface_number
                         .map(|n| format!("MI_{:02X}", n))
                         .unwrap_or_else(|| "MI_--".to_string());
-                    let batt_flag = if it.has_battery_usage { " [STD_BATT]" } else { "" };
+                    let batt_flag = if it.has_battery_usage {
+                        " [STD_BATT]"
+                    } else {
+                        ""
+                    };
                     println!(
                         "    - {} | {:04X}:{:04X} | max(in={}, out={}, feat={}){}",
                         mi,
@@ -171,7 +202,10 @@ fn print_readings(readings: &[BatteryReading], json_mode: bool) {
         return;
     }
 
-    println!("=== Device Battery Live Readings ({} devices) ===", readings.len());
+    println!(
+        "=== Device Battery Live Readings ({} devices) ===",
+        readings.len()
+    );
     if readings.is_empty() {
         println!("  (no battery-reporting wireless peripherals responded)");
         return;
@@ -223,21 +257,26 @@ fn run_watch(interval_secs: u64, max_polls: Option<usize>) {
     let interval = Duration::from_secs(interval_secs.max(2));
     let control = SchedulerControl::new();
     let wake_ctl = control.clone();
-    let _watcher = HotplugWatcher::start(move || {
+    let watcher = HotplugWatcher::start(move || {
         wake_ctl.trigger_refresh();
     });
 
     println!(
         "=== Device Battery Watch (interval={}s, hotplug={}, Ctrl+C to stop) ===",
         interval.as_secs(),
-        if _watcher.is_some() { "on" } else { "off" }
+        if watcher.is_some() { "on" } else { "off" }
     );
     let _ = std::io::stdout().flush();
 
     let (tx, rx) = std::sync::mpsc::channel::<Vec<BatteryReading>>();
-    let handle = devices::scheduler::spawn_polling_loop(scheduler, interval, control.clone(), move |readings| {
-        let _ = tx.send(readings);
-    });
+    let handle = devices::scheduler::spawn_polling_loop(
+        scheduler,
+        interval,
+        control.clone(),
+        move |readings| {
+            let _ = tx.send(readings);
+        },
+    );
 
     let mut last_snapshot: Vec<(String, Option<u8>, ChargeState, bool)> = Vec::new();
     let mut count = 0usize;
@@ -253,18 +292,253 @@ fn run_watch(interval_secs: u64, max_polls: Option<usize>) {
             let _ = std::io::stdout().flush();
             last_snapshot = snap;
         }
-        if let Some(limit) = max_polls
-            && count >= limit
-        {
-            control.stop();
-            break;
+        if let Some(limit) = max_polls {
+            if count >= limit {
+                control.stop();
+                break;
+            }
         }
     }
     let _ = handle.join();
 }
 
+fn run_demo(opaque: bool) {
+    println!(
+        "[device-battery] 正在打开 CPUI 演示窗口（居中显示，{}模式；按 Esc / 右上角 × / Ctrl+C 退出；可加 --opaque 切换标准边框）...",
+        if opaque { "标准边框" } else { "透明圆角置顶" }
+    );
+    let _ = std::io::stdout().flush();
+    let preview = vec![
+        BatteryReading {
+            device_id: "logi-046d-c547-slot1".into(),
+            display_name: "罗技无线鼠标".into(),
+            kind: DeviceKind::Mouse,
+            connection: ConnectionKind::Receiver24G,
+            percent: Some(84),
+            charge_state: ChargeState::Discharging,
+            voltage_mv: Some(3980),
+            asleep: false,
+            vendor_id: Some(0x046D),
+            product_id: Some(0xC547),
+            provider: "logitech_hidpp".into(),
+            confirmed_at_unix: 0,
+        },
+        BatteryReading {
+            device_id: "aula-3554-fa09".into(),
+            display_name: "狼蛛无线键盘".into(),
+            kind: DeviceKind::Keyboard,
+            connection: ConnectionKind::Receiver24G,
+            percent: Some(62),
+            charge_state: ChargeState::Charging,
+            voltage_mv: None,
+            asleep: false,
+            vendor_id: Some(0x3554),
+            product_id: Some(0xFA09),
+            provider: "aula_by_fa09".into(),
+            confirmed_at_unix: 0,
+        },
+    ];
+    if let Err(err) = ui_cpui::run_demo(preview, AppConfig::default(), opaque) {
+        eprintln!("[device-battery] cpui 演示启动失败: {err}");
+        std::process::exit(1);
+    }
+    println!("[device-battery] CPUI 演示窗口已关闭。");
+}
+
+struct RuntimeState {
+    config: AppConfig,
+    raw_readings: Vec<BatteryReading>,
+    alerts: AlertTracker,
+}
+
+fn send_ui_event(tx: &Sender<UiEvent>, waker_slot: &Arc<Mutex<Option<Waker>>>, event: UiEvent) {
+    let _ = tx.send(event);
+    if let Ok(slot) = waker_slot.lock() {
+        if let Some(waker) = slot.as_ref() {
+            waker.wake();
+        }
+    }
+}
+
+fn run_tray(opaque: bool, start_visible: bool) {
+    let _guard = match SingleInstanceGuard::acquire_default() {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            eprintln!("[device-battery] 实例已在运行中。");
+            return;
+        }
+        Err(err) => {
+            eprintln!("[device-battery] 无法创建单实例互斥体: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let config_path = default_config_path();
+    let mut config = match &config_path {
+        Some(path) => {
+            let (cfg, warning) = load_config_or_default(path);
+            if let Some(msg) = warning {
+                eprintln!("[device-battery] 配置加载警告: {msg}");
+            }
+            cfg
+        }
+        None => AppConfig::default(),
+    };
+    // Reflect actual Windows startup registry entry in settings.
+    config.launch_at_startup = is_launch_at_startup_enabled();
+
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiEvent>();
+    let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+
+    let tray_tx = ui_tx.clone();
+    let tray_waker = Arc::clone(&waker_slot);
+    let tray_host = match TrayHost::start(move |cmd| {
+        send_ui_event(&tray_tx, &tray_waker, UiEvent::Tray(cmd));
+    }) {
+        Ok(host) => host,
+        Err(err) => {
+            eprintln!("[device-battery] 系统托盘初始化失败: {err}");
+            std::process::exit(1);
+        }
+    };
+    let tray_handle = tray_host.handle();
+    tray_handle.update_icons(plan_tray_icons(&[], &config), config.tray_style);
+
+    let state = Arc::new(Mutex::new(RuntimeState {
+        config: config.clone(),
+        raw_readings: Vec::new(),
+        alerts: AlertTracker::new(),
+    }));
+
+    let control = SchedulerControl::new();
+    let wake_ctl = control.clone();
+    let hotplug_watcher = HotplugWatcher::start(move || {
+        wake_ctl.trigger_refresh();
+    });
+
+    let poll_state = Arc::clone(&state);
+    let poll_tray = tray_handle.clone();
+    let poll_tx = ui_tx.clone();
+    let poll_waker = Arc::clone(&waker_slot);
+    let scheduler = BatteryScheduler::new(default_providers());
+    let poll_interval = Duration::from_secs(config.poll_interval_secs);
+    let poller_handle = devices::scheduler::spawn_polling_loop(
+        scheduler,
+        poll_interval,
+        control.clone(),
+        move |readings| {
+            let (icons, tray_style, alerts) = {
+                let Ok(mut st) = poll_state.lock() else {
+                    return;
+                };
+                let st = &mut *st;
+                st.raw_readings = readings.clone();
+                let visible = apply_device_overrides(&readings, &st.config.devices);
+                let icons = plan_tray_icons(&visible, &st.config);
+                let alerts = st.alerts.evaluate(&visible, &st.config);
+                (icons, st.config.tray_style, alerts)
+            };
+
+            poll_tray.update_icons(icons, tray_style);
+            for alert in alerts {
+                let is_warning = matches!(alert.kind, BatteryAlertKind::LowBattery { .. });
+                poll_tray.show_notification(&alert.title(), &alert.body(), is_warning);
+            }
+            send_ui_event(&poll_tx, &poll_waker, UiEvent::Readings(readings));
+        },
+    );
+
+    let action_state = Arc::clone(&state);
+    let action_tray = tray_handle.clone();
+    let action_control = control.clone();
+    let action_cfg_path = config_path.clone();
+    let on_action = move |action: UiAction| match action {
+        UiAction::RefreshNow => {
+            action_control.trigger_refresh();
+        }
+        UiAction::SaveConfig(new_cfg) => {
+            let sanitized = new_cfg.sanitized();
+            if let Some(path) = &action_cfg_path {
+                if let Err(err) = save_config_to(path, &sanitized) {
+                    eprintln!("[device-battery] 保存配置失败: {err}");
+                }
+            }
+            let (startup_changed, icons, tray_style) = {
+                let Ok(mut st) = action_state.lock() else {
+                    return;
+                };
+                let changed = st.config.launch_at_startup != sanitized.launch_at_startup;
+                st.config = sanitized.clone();
+                let visible = apply_device_overrides(&st.raw_readings, &st.config.devices);
+                let icons = plan_tray_icons(&visible, &st.config);
+                (changed, icons, st.config.tray_style)
+            };
+            if startup_changed {
+                if let Err(err) = set_launch_at_startup(sanitized.launch_at_startup) {
+                    eprintln!("[device-battery] 更新开机自启失败: {err}");
+                }
+            }
+            action_control.set_interval(Duration::from_secs(sanitized.poll_interval_secs));
+            action_tray.update_icons(icons, tray_style);
+        }
+        UiAction::Quit => {
+            action_control.stop();
+            action_tray.shutdown();
+        }
+    };
+
+    let ready_slot = Arc::clone(&waker_slot);
+    let on_waker_ready = move |waker: Waker| {
+        if let Ok(mut slot) = ready_slot.lock() {
+            *slot = Some(waker);
+        }
+    };
+
+    if let Err(err) = ui_cpui::run_tray_app(
+        Vec::new(),
+        config,
+        ui_rx,
+        on_action,
+        on_waker_ready,
+        opaque,
+        start_visible,
+    ) {
+        eprintln!("[device-battery] 托盘界面运行失败: {err}");
+    }
+
+    control.stop();
+    drop(hotplug_watcher);
+    tray_handle.shutdown();
+    drop(tray_host);
+    let _ = poller_handle.join();
+}
+
+fn print_help() {
+    println!(
+        "device-battery (P2)\n\
+         Usage:\n\
+         \tdevice-battery [--tray] [--opaque] [--start-visible]   Run tray app (default)\n\
+         \tdevice-battery --probe [--all|--json]                  Zero-write hardware probe\n\
+         \tdevice-battery --poll [--json]                         One-shot live battery poll\n\
+         \tdevice-battery --watch [--interval SECS] [--max-polls N]\n\
+         \tdevice-battery --ui-demo [--opaque]                    Open preview popup window"
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_cli = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--probe" | "--poll" | "--watch" | "--ui-demo" | "--help" | "-h"));
+    if is_cli {
+        maybe_attach_console();
+    }
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+
     if args.iter().any(|a| a == "--probe") {
         let json_mode = args.iter().any(|a| a == "--json");
         let show_all = args.iter().any(|a| a == "--all");
@@ -294,50 +568,11 @@ fn main() {
 
     if args.iter().any(|a| a == "--ui-demo") {
         let opaque = args.iter().any(|a| a == "--opaque");
-        println!(
-            "[device-battery] 正在打开 CPUI 演示窗口（居中显示，{}模式；按 Esc / 右上角 × / Ctrl+C 退出；可加 --opaque 切换标准边框）...",
-            if opaque { "标准边框" } else { "透明圆角置顶" }
-        );
-        let _ = std::io::stdout().flush();
-        let preview = vec![
-            BatteryReading {
-                device_id: "logi-046d-c547-slot1".into(),
-                display_name: "罗技无线鼠标".into(),
-                kind: DeviceKind::Mouse,
-                connection: ConnectionKind::Receiver24G,
-                percent: Some(84),
-                charge_state: ChargeState::Discharging,
-                voltage_mv: None,
-                asleep: false,
-                vendor_id: Some(0x046D),
-                product_id: Some(0xC547),
-                provider: "logitech_hidpp".into(),
-                confirmed_at_unix: 0,
-            },
-            BatteryReading {
-                device_id: "aula-3554-fa09".into(),
-                display_name: "狼蛛无线键盘".into(),
-                kind: DeviceKind::Keyboard,
-                connection: ConnectionKind::Receiver24G,
-                percent: Some(62),
-                charge_state: ChargeState::Charging,
-                voltage_mv: None,
-                asleep: false,
-                vendor_id: Some(0x3554),
-                product_id: Some(0xFA09),
-                provider: "aula_by_fa09".into(),
-                confirmed_at_unix: 0,
-            },
-        ];
-        if let Err(err) = ui_cpui::run_demo(preview, AppConfig::default(), opaque) {
-            eprintln!("[device-battery] cpui 演示启动失败: {err}");
-            std::process::exit(1);
-        }
-        println!("[device-battery] CPUI 演示窗口已关闭。");
+        run_demo(opaque);
         return;
     }
 
-    println!(
-        "device-battery (P1). Flags: `--probe [--all|--json]`, `--poll [--json]`, `--watch [--interval SECS]`, `--ui-demo [--opaque]`"
-    );
+    let opaque = args.iter().any(|a| a == "--opaque");
+    let start_visible = args.iter().any(|a| a == "--start-visible");
+    run_tray(opaque, start_visible);
 }
