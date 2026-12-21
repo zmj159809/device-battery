@@ -1,5 +1,7 @@
 pub mod bluetooth;
 pub mod guard;
+pub mod hotplug;
+pub mod std_battery;
 pub mod topology;
 
 use thiserror::Error;

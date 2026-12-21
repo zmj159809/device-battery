@@ -1,7 +1,8 @@
 use core_model::{AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind};
 use devices::default_providers;
-use devices::scheduler::BatteryScheduler;
+use devices::scheduler::{BatteryScheduler, SchedulerControl};
 use hid_core::bluetooth::discover_bluetooth_pnp;
+use hid_core::hotplug::HotplugWatcher;
 use hid_core::topology::{HidInterfaceInfo, ReportIdCap, discover_hid_topology};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -217,24 +218,49 @@ fn run_poll(json_mode: bool) {
     print_readings(&readings, json_mode);
 }
 
-fn run_watch(interval_secs: u64) {
-    let mut scheduler = BatteryScheduler::new(default_providers());
-    let interval = Duration::from_secs(interval_secs.max(5));
+fn run_watch(interval_secs: u64, max_polls: Option<usize>) {
+    let scheduler = BatteryScheduler::new(default_providers());
+    let interval = Duration::from_secs(interval_secs.max(2));
+    let control = SchedulerControl::new();
+    let wake_ctl = control.clone();
+    let _watcher = HotplugWatcher::start(move || {
+        wake_ctl.trigger_refresh();
+    });
+
+    println!(
+        "=== Device Battery Watch (interval={}s, hotplug={}, Ctrl+C to stop) ===",
+        interval.as_secs(),
+        if _watcher.is_some() { "on" } else { "off" }
+    );
+    let _ = std::io::stdout().flush();
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<BatteryReading>>();
+    let handle = devices::scheduler::spawn_polling_loop(scheduler, interval, control.clone(), move |readings| {
+        let _ = tx.send(readings);
+    });
+
     let mut last_snapshot: Vec<(String, Option<u8>, ChargeState, bool)> = Vec::new();
-    println!("=== Device Battery Watch (interval={}s, Ctrl+C to stop) ===", interval.as_secs());
-    loop {
-        let readings = scheduler.poll_once();
+    let mut count = 0usize;
+    while let Ok(readings) = rx.recv() {
+        count += 1;
         let snap: Vec<_> = readings
             .iter()
             .map(|r| (r.device_id.clone(), r.percent, r.charge_state, r.asleep))
             .collect();
-        if snap != last_snapshot {
+        if snap != last_snapshot || max_polls.is_some() {
+            println!("-- poll #{count} --");
             print_readings(&readings, false);
             let _ = std::io::stdout().flush();
             last_snapshot = snap;
         }
-        std::thread::sleep(interval);
+        if let Some(limit) = max_polls
+            && count >= limit
+        {
+            control.stop();
+            break;
+        }
     }
+    let _ = handle.join();
 }
 
 fn main() {
@@ -258,7 +284,11 @@ fn main() {
             .find(|w| w[0] == "--interval")
             .and_then(|w| w[1].parse::<u64>().ok())
             .unwrap_or(15);
-        run_watch(interval);
+        let max_polls = args
+            .windows(2)
+            .find(|w| w[0] == "--max-polls")
+            .and_then(|w| w[1].parse::<usize>().ok());
+        run_watch(interval, max_polls);
         return;
     }
 
