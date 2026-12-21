@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 core-model.workspace = true
 thiserror.workspace = true
+windows.workspace = true
+windows-core.workspace = true

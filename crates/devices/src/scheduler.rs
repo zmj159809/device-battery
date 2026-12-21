@@ -5,7 +5,7 @@ use core_model::BatteryReading;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Aggregates readings from multiple providers while preserving the last confirmed battery
 /// percentage whenever a wireless peripheral enters sleep mode.
@@ -69,10 +69,20 @@ pub struct SchedulerControl {
     shared: Arc<(Mutex<ControlState>, Condvar)>,
 }
 
-#[derive(Default)]
 struct ControlState {
     stop: bool,
     wake: bool,
+    interval: Duration,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        Self {
+            stop: false,
+            wake: false,
+            interval: Duration::from_secs(60),
+        }
+    }
 }
 
 impl SchedulerControl {
@@ -80,6 +90,24 @@ impl SchedulerControl {
         Self {
             shared: Arc::new((Mutex::new(ControlState::default()), Condvar::new())),
         }
+    }
+
+    pub fn set_interval(&self, interval: Duration) {
+        let clamped = interval.max(Duration::from_secs(1));
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            if st.interval != clamped {
+                st.interval = clamped;
+                cvar.notify_all();
+            }
+        }
+    }
+
+    pub fn interval(&self) -> Duration {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .map(|st| st.interval)
+            .unwrap_or_else(|_| Duration::from_secs(60))
     }
 
     pub fn trigger_refresh(&self) {
@@ -98,20 +126,30 @@ impl SchedulerControl {
         }
     }
 
-    fn wait_timeout(&self, dur: Duration) -> bool {
+    fn wait_next_poll(&self, last_poll: Instant) -> bool {
         let (lock, cvar) = &*self.shared;
         let Ok(mut st) = lock.lock() else {
             return true;
         };
-        if !st.stop && !st.wake {
-            if let Ok((next, _)) = cvar.wait_timeout(st, dur) {
-                st = next;
-            } else {
+        loop {
+            if st.stop {
                 return true;
             }
+            if st.wake {
+                st.wake = false;
+                return false;
+            }
+            let deadline = last_poll + st.interval;
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match cvar.wait_timeout(st, remaining) {
+                Ok((next, _)) => st = next,
+                Err(_) => return true,
+            }
         }
-        st.wake = false;
-        st.stop
     }
 }
 
@@ -131,12 +169,14 @@ pub fn spawn_polling_loop<F>(
 where
     F: FnMut(Vec<BatteryReading>) + Send + 'static,
 {
+    control.set_interval(interval);
     thread::Builder::new()
         .name("device-battery-poller".into())
         .spawn(move || loop {
             let readings = scheduler.poll_once();
+            let polled_at = Instant::now();
             on_update(readings);
-            if control.wait_timeout(interval) {
+            if control.wait_next_poll(polled_at) {
                 break;
             }
         })
@@ -202,5 +242,21 @@ mod tests {
         assert_eq!(r2[0].percent, Some(74));
         assert!(r2[0].asleep);
         assert_eq!(r2[0].confirmed_at_unix, 1000);
+    }
+
+    #[test]
+    fn shrinking_interval_wakes_waiter_immediately_when_elapsed() {
+        let control = SchedulerControl::new();
+        control.set_interval(Duration::from_secs(300));
+        let waiter = control.clone();
+        let past = Instant::now() - Duration::from_secs(5);
+
+        let handle = thread::spawn(move || waiter.wait_next_poll(past));
+        thread::sleep(Duration::from_millis(20));
+        control.set_interval(Duration::from_secs(2));
+
+        let stopped = handle.join().expect("waiter thread should finish");
+        assert!(!stopped);
+        assert_eq!(control.interval(), Duration::from_secs(2));
     }
 }
