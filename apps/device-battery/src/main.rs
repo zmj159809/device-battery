@@ -1,8 +1,11 @@
 use core_model::{AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind};
+use devices::default_providers;
+use devices::scheduler::BatteryScheduler;
 use hid_core::bluetooth::discover_bluetooth_pnp;
 use hid_core::topology::{HidInterfaceInfo, ReportIdCap, discover_hid_topology};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::time::Duration;
 
 const INTERESTING_VIDS: &[u16] = &[
     0x046D, // Logitech
@@ -158,12 +161,104 @@ fn run_probe(json_mode: bool, show_all: bool) {
     }
 }
 
+fn print_readings(readings: &[BatteryReading], json_mode: bool) {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(readings).unwrap_or_else(|_| "[]".into())
+        );
+        return;
+    }
+
+    println!("=== Device Battery Live Readings ({} devices) ===", readings.len());
+    if readings.is_empty() {
+        println!("  (no battery-reporting wireless peripherals responded)");
+        return;
+    }
+    for r in readings {
+        let pct = r
+            .percent
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "--".into());
+        let state = match (r.asleep, r.charge_state) {
+            (true, _) => "休眠/离线（保留上次电量）",
+            (false, ChargeState::Charging) => "充电中",
+            (false, ChargeState::Full) => "已充满",
+            (false, ChargeState::Discharging) => "放电中",
+            (false, ChargeState::Unknown) => "充电状态未知",
+        };
+        let conn = match r.connection {
+            ConnectionKind::Receiver24G => "2.4G",
+            ConnectionKind::WiredUsb => "USB有线",
+            ConnectionKind::Bluetooth => "蓝牙",
+            ConnectionKind::Unknown => "未知",
+        };
+        let kind = match r.kind {
+            DeviceKind::Mouse => "鼠标",
+            DeviceKind::Keyboard => "键盘",
+            DeviceKind::Headset => "耳机",
+            DeviceKind::Gamepad => "手柄",
+            DeviceKind::Other => "外设",
+        };
+        let mv = r
+            .voltage_mv
+            .map(|v| format!(" | {v}mV"))
+            .unwrap_or_default();
+        println!(
+            "  - [{} / {}] {} : {} ({}){mv}  [id={}, provider={}]",
+            kind, conn, r.display_name, pct, state, r.device_id, r.provider
+        );
+    }
+}
+
+fn run_poll(json_mode: bool) {
+    let mut scheduler = BatteryScheduler::new(default_providers());
+    let readings = scheduler.poll_once();
+    print_readings(&readings, json_mode);
+}
+
+fn run_watch(interval_secs: u64) {
+    let mut scheduler = BatteryScheduler::new(default_providers());
+    let interval = Duration::from_secs(interval_secs.max(5));
+    let mut last_snapshot: Vec<(String, Option<u8>, ChargeState, bool)> = Vec::new();
+    println!("=== Device Battery Watch (interval={}s, Ctrl+C to stop) ===", interval.as_secs());
+    loop {
+        let readings = scheduler.poll_once();
+        let snap: Vec<_> = readings
+            .iter()
+            .map(|r| (r.device_id.clone(), r.percent, r.charge_state, r.asleep))
+            .collect();
+        if snap != last_snapshot {
+            print_readings(&readings, false);
+            let _ = std::io::stdout().flush();
+            last_snapshot = snap;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--probe") {
         let json_mode = args.iter().any(|a| a == "--json");
         let show_all = args.iter().any(|a| a == "--all");
         run_probe(json_mode, show_all);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--poll") {
+        let json_mode = args.iter().any(|a| a == "--json");
+        run_poll(json_mode);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--watch") {
+        let interval = args
+            .windows(2)
+            .find(|w| w[0] == "--interval")
+            .and_then(|w| w[1].parse::<u64>().ok())
+            .unwrap_or(15);
+        run_watch(interval);
         return;
     }
 
@@ -213,6 +308,6 @@ fn main() {
     }
 
     println!(
-        "device-battery (P0 bootstrap). Flags: `--probe [--all|--json]`, `--ui-demo [--opaque]`"
+        "device-battery (P1). Flags: `--probe [--all|--json]`, `--poll [--json]`, `--watch [--interval SECS]`, `--ui-demo [--opaque]`"
     );
 }

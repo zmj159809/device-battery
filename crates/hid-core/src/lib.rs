@@ -1,4 +1,5 @@
 pub mod bluetooth;
+pub mod guard;
 pub mod topology;
 
 use thiserror::Error;
@@ -13,4 +14,17 @@ pub enum HidCoreError {
     NoPreparsedData,
     #[error("HIDP call `{func}` failed with NTSTATUS(0x{status:08X})")]
     HidpStatus { func: &'static str, status: u32 },
+    #[error("HID write rejected by safety policy: {0}")]
+    PolicyRejected(String),
+    #[error("HID write budget exhausted ({limit} writes max)")]
+    WriteBudgetExhausted { limit: usize },
+    #[error("HID report length mismatch: expected {expected} bytes, got {actual}")]
+    ReportLengthMismatch { expected: usize, actual: usize },
+    #[error("HID device path rejected before open: {0}")]
+    PathRejected(String),
+    #[error("HID overlapped I/O failed during `{op}`: {source}")]
+    IoFailed {
+        op: &'static str,
+        source: windows_core::Error,
+    },
 }
