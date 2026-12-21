@@ -1,4 +1,38 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
+
+pub mod alerts;
+pub mod config;
+pub mod projection;
+
+pub use alerts::{AlertTracker, BatteryAlert, BatteryAlertKind};
+pub use config::{default_config_path, load_config_from, load_config_or_default, save_config_to};
+pub use projection::{
+    TrayCommand, TrayIconSpec, TraySlot, apply_device_overrides, format_reading_tooltip,
+    plan_tray_icons,
+};
+
+/// Errors produced by `core-model` configuration persistence and validation.
+#[derive(Debug, thiserror::Error)]
+pub enum CoreModelError {
+    #[error("config path has no file name: {path}")]
+    InvalidConfigPath { path: PathBuf },
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse config TOML from {path}: {source}")]
+    TomlDeserialize {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("failed to serialize config TOML: {0}")]
+    TomlSerialize(#[from] toml::ser::Error),
+}
 
 /// Category of a tracked peripheral device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
