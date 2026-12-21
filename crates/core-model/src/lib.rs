@@ -1,0 +1,149 @@
+use serde::{Deserialize, Serialize};
+
+/// Category of a tracked peripheral device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Mouse,
+    Keyboard,
+    Headset,
+    Gamepad,
+    Other,
+}
+
+/// Transport channel through which the battery reading was acquired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionKind {
+    Receiver24G,
+    WiredUsb,
+    Bluetooth,
+    Unknown,
+}
+
+/// Current power/charging state of a peripheral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChargeState {
+    Discharging,
+    Charging,
+    Full,
+    Unknown,
+}
+
+/// Normalized battery reading produced by a device provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryReading {
+    pub device_id: String,
+    pub display_name: String,
+    pub kind: DeviceKind,
+    pub connection: ConnectionKind,
+    /// Battery percentage (0..=100), `None` when device is asleep or unreadable.
+    pub percent: Option<u8>,
+    pub charge_state: ChargeState,
+    pub voltage_mv: Option<u16>,
+    pub asleep: bool,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+    pub provider: String,
+    /// Unix timestamp in seconds when this reading was confirmed live.
+    pub confirmed_at_unix: u64,
+}
+
+/// Visual layout for the main tray popup panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupLayout {
+    #[default]
+    Ring,
+    Bar,
+}
+
+/// Application theme preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Tray icon display style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayIconStyle {
+    #[default]
+    Number,
+    IconAndNumber,
+    IconOnly,
+}
+
+/// Per-device user overrides (alias, visibility, ordering).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DeviceOverride {
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    pub sort_order: Option<i32>,
+}
+
+/// Lean application configuration persisted locally as TOML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
+    pub layout: PopupLayout,
+    #[serde(default)]
+    pub tray_style: TrayIconStyle,
+    /// Show separate tray icons per primary device (e.g., mouse + keyboard).
+    #[serde(default = "default_true")]
+    pub split_tray_icons: bool,
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_low_battery_threshold")]
+    pub low_battery_threshold: u8,
+    /// Optional battery-health charge limit reminder: 0 (off), 80, 85, or 90.
+    #[serde(default)]
+    pub charge_guard_percent: u8,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub devices: std::collections::BTreeMap<String, DeviceOverride>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_poll_interval_secs() -> u64 {
+    60
+}
+
+fn default_low_battery_threshold() -> u8 {
+    20
+}
+
+fn default_language() -> String {
+    "zh-CN".to_string()
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::System,
+            layout: PopupLayout::Ring,
+            tray_style: TrayIconStyle::Number,
+            split_tray_icons: true,
+            poll_interval_secs: default_poll_interval_secs(),
+            low_battery_threshold: default_low_battery_threshold(),
+            charge_guard_percent: 0,
+            launch_at_startup: false,
+            language: default_language(),
+            devices: std::collections::BTreeMap::new(),
+        }
+    }
+}

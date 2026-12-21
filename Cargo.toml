@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-model",
+    "crates/hid-core",
+    "crates/devices",
+    "crates/win-shell",
+    "crates/ui-cpui",
+    "apps/device-battery",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+core-model = { path = "crates/core-model" }
+hid-core = { path = "crates/hid-core" }
+devices = { path = "crates/devices" }
+win-shell = { path = "crates/win-shell" }
+ui-cpui = { path = "crates/ui-cpui" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+thiserror = "2.0"
+cpui = "0.4"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,11 @@
+[package]
+name = "ui-cpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-model.workspace = true
+cpui.workspace = true
+windows.workspace = true
+windows-core.workspace = true
