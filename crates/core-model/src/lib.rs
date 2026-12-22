@@ -4,14 +4,23 @@ use serde::{Deserialize, Serialize};
 
 pub mod alerts;
 pub mod config;
+pub mod history;
 pub mod projection;
 
 pub use alerts::{AlertTracker, BatteryAlert, BatteryAlertKind};
 pub use config::{default_config_path, load_config_from, load_config_or_default, save_config_to};
+pub use history::{
+    HISTORY_RETENTION_SECS, HistorySample, HistoryStore, MAX_HISTORY_INTERVAL_SECS,
+    MAX_HISTORY_SAMPLES, MIN_HISTORY_INTERVAL_SECS, append_history_samples, default_history_path,
+    load_history_from, save_history_to,
+};
 pub use projection::{
     TrayCommand, TrayIconSpec, TraySlot, apply_device_overrides, format_reading_tooltip,
     plan_tray_icons,
 };
+
+/// Canonical public repository URL for this project.
+pub const REPO_URL: &str = "https://github.com/zmj159809/device-battery";
 
 /// Errors produced by `core-model` configuration persistence and validation.
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +145,9 @@ pub struct AppConfig {
     pub split_tray_icons: bool,
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
+    /// Minimum interval between persisted battery history samples (default 60s = 1 minute).
+    #[serde(default = "default_history_interval_secs")]
+    pub history_interval_secs: u64,
     #[serde(default = "default_low_battery_threshold")]
     pub low_battery_threshold: u8,
     /// Optional battery-health charge limit reminder: 0 (off), 80, 85, or 90.
@@ -157,6 +169,10 @@ fn default_poll_interval_secs() -> u64 {
     60
 }
 
+fn default_history_interval_secs() -> u64 {
+    60
+}
+
 fn default_low_battery_threshold() -> u8 {
     20
 }
@@ -173,6 +189,7 @@ impl Default for AppConfig {
             tray_style: TrayIconStyle::Number,
             split_tray_icons: true,
             poll_interval_secs: default_poll_interval_secs(),
+            history_interval_secs: default_history_interval_secs(),
             low_battery_threshold: default_low_battery_threshold(),
             charge_guard_percent: 0,
             launch_at_startup: false,

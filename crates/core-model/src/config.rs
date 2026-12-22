@@ -2,7 +2,10 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::{AppConfig, CoreModelError, DeviceOverride};
+use crate::{
+    AppConfig, CoreModelError, DeviceOverride, MAX_HISTORY_INTERVAL_SECS,
+    MIN_HISTORY_INTERVAL_SECS,
+};
 
 const MIN_POLL_INTERVAL_SECS: u64 = 10;
 const MAX_POLL_INTERVAL_SECS: u64 = 3600;
@@ -42,6 +45,9 @@ impl AppConfig {
             poll_interval_secs: self
                 .poll_interval_secs
                 .clamp(MIN_POLL_INTERVAL_SECS, MAX_POLL_INTERVAL_SECS),
+            history_interval_secs: self
+                .history_interval_secs
+                .clamp(MIN_HISTORY_INTERVAL_SECS, MAX_HISTORY_INTERVAL_SECS),
             low_battery_threshold: self
                 .low_battery_threshold
                 .clamp(MIN_LOW_BATTERY_THRESHOLD, MAX_LOW_BATTERY_THRESHOLD),
@@ -271,6 +277,7 @@ mod tests {
             tray_style: TrayIconStyle::IconAndNumber,
             split_tray_icons: false,
             poll_interval_secs: 5,
+            history_interval_secs: 120,
             low_battery_threshold: 15,
             charge_guard_percent: 84,
             launch_at_startup: true,
@@ -295,6 +302,7 @@ mod tests {
         assert_eq!(loaded.tray_style, TrayIconStyle::IconAndNumber);
         assert!(!loaded.split_tray_icons);
         assert_eq!(loaded.poll_interval_secs, 10);
+        assert_eq!(loaded.history_interval_secs, 120);
         assert_eq!(loaded.charge_guard_percent, 85);
         assert!(loaded.launch_at_startup);
         assert_eq!(loaded.devices["mouse-1"].alias.as_deref(), Some("罗技 GPW"));
