@@ -337,6 +337,7 @@ fn run_diagnose(out_path: Option<&str>) {
             "config_warning": config_warning,
             "launch_at_startup": is_launch_at_startup_enabled(),
             "layout": config.layout,
+            "skin": config.skin,
             "theme": config.theme,
             "tray_style": config.tray_style,
             "split_tray_icons": config.split_tray_icons,

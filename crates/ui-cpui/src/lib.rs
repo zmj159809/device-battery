@@ -1,18 +1,19 @@
 //! Thin facade isolating DEEIX-AI/cpui UI surfaces (main battery popup + lean settings window).
 
+mod skins;
+
 use core_model::{
     AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind, HistorySample,
-    MAX_HISTORY_SAMPLES, PopupLayout, REPO_URL, ThemeMode, TrayCommand, TrayIconStyle,
+    MAX_HISTORY_SAMPLES, PopupLayout, PopupSkin, REPO_URL, ThemeMode, TrayCommand, TrayIconStyle,
     apply_device_overrides, default_config_path, default_history_path,
 };
 use cpui::{
-    Align, App, AppControl, Appearance, Bitmap, Color, ColorStop, FillRule, Font, GradientShape,
-    IconName, Key, LineCap, LineJoin, Monitor, Options, Path, Rect, Scrollbar, Sizing,
-    StrokeStyle, Theme, Ui, Window,
+    Align, App, AppControl, Appearance, Bitmap, Color, ColorStop, CursorIcon, FillRule, Font,
+    GradientShape, IconName, Key, LineCap, LineJoin, Monitor, Options, Path, Rect, Scrollbar,
+    Sizing, StrokeStyle, Theme, Ui, Window, accesskit::Role,
 };
 pub use cpui::Waker;
 use std::collections::{BTreeMap, BTreeSet};
-use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -285,6 +286,45 @@ fn macos_dark_theme() -> Theme {
     }
 }
 
+/// Renders a rounded card shell whose chrome and border are painted by the active skin.
+#[allow(clippy::too_many_arguments)]
+fn skin_card_shell(
+    ui: &mut Ui<'_>,
+    skin: PopupSkin,
+    palette: skins::SkinPalette,
+    fixed_width: Option<f32>,
+    pad: f32,
+    gap: f32,
+    center_items: bool,
+    body: impl FnOnce(&mut Ui<'_>),
+) {
+    let shadow = ui.theme().shadow;
+    let mut stack = ui.stack();
+    if let Some(w) = fixed_width {
+        stack = stack.w(w);
+    } else {
+        stack = stack.w_fill();
+    }
+    if matches!(skin, PopupSkin::Classic | PopupSkin::Soft) {
+        stack = stack.rounded(palette.radius).shadow(10, 2, shadow);
+    }
+    stack.children(|ui| {
+        ui.column().absolute().inset(0).children(|ui| {
+            ui.canvas(Sizing::FILL, Sizing::FILL)
+                .pointer_events_none()
+                .paint(move |p| {
+                    let (w, h) = p.size();
+                    skins::paint_card_chrome(p, Rect::new(0.0, 0.0, w, h), skin, &palette);
+                });
+        });
+        let mut inner = ui.column().w_fill().p(pad).gap(gap);
+        if center_items {
+            inner = inner.items_center();
+        }
+        inner.children(body);
+    });
+}
+
 /// Render a classic macOS grouped inset preference section with a concise heading above it.
 fn mac_section(ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
     ui.column().w_fill().gap(6).children(|ui| {
@@ -292,7 +332,7 @@ fn mac_section(ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
         ui.column()
             .w_fill()
             .px(16)
-            .py(14)
+            .py(12)
             .gap(10)
             .bg_surface()
             .bordered()
@@ -453,7 +493,7 @@ impl BatteryUiApp {
     fn settings_options() -> Options {
         with_app_icon(
             Options::new("设备电量 - 设置")
-                .size(560, 640)
+                .size(560, 680)
                 .min_size(500, 520)
                 .resizable(false)
                 .centered()
@@ -470,7 +510,7 @@ impl BatteryUiApp {
             PopupLayout::Ring => POPUP_RING_HEIGHT,
             PopupLayout::Bar => {
                 let rows = self.readings.len().min(4) as f32;
-                (82.0 + rows * 82.0).clamp(172.0, 420.0)
+                (82.0 + rows * 92.0).clamp(172.0, 460.0)
             }
         }
     }
@@ -480,21 +520,6 @@ impl BatteryUiApp {
             ThemeMode::System => Appearance::System,
             ThemeMode::Light => Appearance::Light,
             ThemeMode::Dark => Appearance::Dark,
-        }
-    }
-
-    fn battery_color(percent: Option<u8>, charge: ChargeState, asleep: bool, low_threshold: u8, accent: Color) -> Color {
-        if asleep {
-            return Color::hex(0x94a3b8);
-        }
-        if matches!(charge, ChargeState::Charging | ChargeState::Full) {
-            return Color::hex(0x22c55e);
-        }
-        match percent {
-            Some(p) if p <= low_threshold => Color::hex(0xef4444),
-            Some(p) if p >= 50 => Color::hex(0x22c55e),
-            Some(_) => Color::hex(0xf59e0b),
-            None => accent.alpha(0.45),
         }
     }
 
@@ -685,9 +710,13 @@ impl BatteryUiApp {
             self.last_applied_theme = Some(self.config.theme);
         }
 
-        let mut root = ui.column().fill().p(16).gap(12).bg_surface();
+        let skin = self.config.skin;
+        let palette = skins::skin_palette(skin, ui.theme().is_dark());
+        let mut root = ui.column().fill().p(16).gap(12).bg(palette.panel_bg);
         if !self.opaque_window {
-            root = root.rounded_lg().bordered();
+            root = root
+                .rounded(palette.radius)
+                .border(1, palette.panel_border);
         }
         root.children(|ui| {
             // Header bar (draggable when floating)
@@ -697,7 +726,7 @@ impl BatteryUiApp {
                 .items_center()
                 .drag_window()
                 .children(|ui| {
-                    ui.heading("设备电量");
+                    ui.heading("设备电量").text_color(palette.fg);
                     ui.spacer();
                     if self.mode == RunMode::Tray
                         && ui
@@ -753,9 +782,10 @@ impl BatteryUiApp {
 
             // Device cards
             if self.readings.is_empty() {
-                ui.card().w_fill().children(|ui| {
+                skin_card_shell(ui, skin, palette, None, 16.0, 8.0, false, |ui| {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text("未检测到可见无线外设").muted();
+                        ui.text("未检测到可见无线外设")
+                            .text_color(palette.muted_fg);
                         ui.spacer();
                         if self.mode == RunMode::Tray && ui.button("刷新").small().clicked() {
                             self.emit(UiAction::RefreshNow);
@@ -764,14 +794,14 @@ impl BatteryUiApp {
                 });
             } else {
                 match self.config.layout {
-                    PopupLayout::Ring => self.render_ring_cards(ui),
-                    PopupLayout::Bar => self.render_bar_cards(ui),
+                    PopupLayout::Ring => self.render_ring_cards(ui, palette),
+                    PopupLayout::Bar => self.render_bar_cards(ui, palette),
                 }
             }
         });
     }
 
-    fn render_ring_cards(&self, ui: &mut Ui<'_>) {
+    fn render_ring_cards(&self, ui: &mut Ui<'_>, palette: skins::SkinPalette) {
         let needs_scroll = self.readings.len() > 2;
         if needs_scroll {
             ui.scroll()
@@ -781,77 +811,90 @@ impl BatteryUiApp {
                 .children(|ui| {
                     ui.row().gap(10).children(|ui| {
                         for dev in &self.readings {
-                            self.render_single_ring_card(ui, dev, true);
+                            self.render_single_ring_card(ui, dev, true, palette);
                         }
                     });
                 });
         } else {
             ui.row().w_fill().gap(10).children(|ui| {
                 for dev in &self.readings {
-                    self.render_single_ring_card(ui, dev, false);
+                    self.render_single_ring_card(ui, dev, false, palette);
                 }
             });
         }
     }
 
-    fn render_single_ring_card(&self, ui: &mut Ui<'_>, dev: &BatteryReading, fixed_width: bool) {
+    fn render_single_ring_card(
+        &self,
+        ui: &mut Ui<'_>,
+        dev: &BatteryReading,
+        fixed_width: bool,
+        palette: skins::SkinPalette,
+    ) {
         let low_threshold = self.config.low_battery_threshold;
         let settled = self.layered_settled;
+        let skin = self.config.skin;
+        let ring_size = if skin == PopupSkin::Classic { 76 } else { 84 };
         ui.key(&dev.device_id, |ui| {
-            let card = if fixed_width {
-                ui.card().w(166)
-            } else {
-                ui.card().w_fill()
-            };
-            card.children(|ui| {
-                ui.column().w_fill().gap(6).items_center().children(|ui| {
+            skin_card_shell(
+                ui,
+                skin,
+                palette,
+                fixed_width.then_some(166.0),
+                12.0,
+                6.0,
+                true,
+                |ui| {
                     let pct = dev.percent;
                     let charge = dev.charge_state;
                     let asleep = dev.asleep;
-                    ui.canvas(76, 76).paint(move |p| {
-                        let (w, h) = p.size();
-                        let center = (w * 0.5, h * 0.5);
-                        let radius = w.min(h) * 0.5 - 7.0;
-                        // Tiny 1-bit alpha delta on the pre-settle frame guarantees one
-                        // post-show layered commit after Win32 `SWP_ASYNCWINDOWPOS` settles.
-                        let track = if settled {
-                            p.theme().border
-                        } else {
-                            p.theme().border.alpha(0.99)
-                        };
-                        p.circle(center, radius, 6.0, track);
-
-                        if let Some(val) = pct {
-                            let frac = (f32::from(val.min(100))) / 100.0;
-                            if frac > 0.0 {
-                                let start = -FRAC_PI_2;
-                                let end = start + TAU * frac.min(0.999);
-                                let mut arc = Path::new();
-                                arc.arc(center, radius, start, end);
-                                let color = Self::battery_color(
-                                    pct,
-                                    charge,
-                                    asleep,
-                                    low_threshold,
-                                    p.theme().accent,
-                                );
-                                p.stroke_path(
-                                    &arc,
-                                    StrokeStyle::new(6.0).cap(LineCap::Round),
-                                    color,
-                                );
-                            }
-                        }
-                    });
-
-                    let pct_text = match (dev.percent, Self::state_suffix(dev, low_threshold)) {
+                    let status = Self::state_suffix(dev, low_threshold);
+                    let pct_text = match (dev.percent, status) {
                         (Some(v), Some(state)) => format!("{v}% {state}"),
                         (Some(v), None) => format!("{v}%"),
                         (None, Some(state)) => format!("-- {state}"),
                         (None, None) => "--".to_string(),
                     };
-                    ui.heading(pct_text);
-                    ui.text(&dev.display_name).truncate();
+                    let ring_aria = format!("{} {pct_text}", dev.display_name);
+                    ui.canvas(ring_size, ring_size)
+                        .aria_label(ring_aria)
+                        .paint(move |p| {
+                            skins::paint_ring_indicator(
+                                p,
+                                skin,
+                                &palette,
+                                pct,
+                                charge,
+                                asleep,
+                                low_threshold,
+                                settled,
+                            );
+                        });
+
+                    if skin == PopupSkin::Classic {
+                        ui.heading(pct_text).text_color(palette.fg);
+                    } else {
+                        let (dot_color, _) = skins::battery_gradient(
+                            &palette,
+                            pct,
+                            charge,
+                            asleep,
+                            low_threshold,
+                        );
+                        let status_label = status.unwrap_or("放电中");
+                        ui.row().items_center().gap(5).children(|ui| {
+                            ui.canvas(6, 6).pointer_events_none().paint(move |p| {
+                                p.rounded(Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
+                            });
+                            ui.text(status_label)
+                                .text_sm()
+                                .text_color(palette.muted_fg);
+                        });
+                    }
+                    ui.text(&dev.display_name)
+                        .text_color(palette.fg)
+                        .font_medium()
+                        .truncate();
                     let meta = match dev.voltage_mv {
                         Some(mv) => format!(
                             "{} / {} / {mv}mV",
@@ -864,15 +907,25 @@ impl BatteryUiApp {
                             Self::conn_label(dev.connection)
                         ),
                     };
-                    ui.text(meta).muted().truncate();
-                });
-            });
+                    ui.text(meta)
+                        .text_sm()
+                        .tabular_nums(true)
+                        .text_color(palette.muted_fg)
+                        .truncate();
+                },
+            );
         });
     }
 
-    fn render_bar_cards(&self, ui: &mut Ui<'_>) {
+    fn render_bar_cards(&self, ui: &mut Ui<'_>, palette: skins::SkinPalette) {
         let low_threshold = self.config.low_battery_threshold;
         let settled = self.layered_settled;
+        let skin = self.config.skin;
+        let bar_h = match skin {
+            PopupSkin::Classic => 10,
+            PopupSkin::Gauge => 16,
+            PopupSkin::Matrix | PopupSkin::Telemetry | PopupSkin::Soft => 14,
+        };
         ui.scroll()
             .w_fill()
             .fill()
@@ -881,62 +934,65 @@ impl BatteryUiApp {
                 ui.column().w_fill().gap(8).children(|ui| {
                     for dev in &self.readings {
                         ui.key(&dev.device_id, |ui| {
-                            ui.card().w_fill().children(|ui| {
-                                ui.column().w_fill().gap(5).children(|ui| {
-                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                        ui.heading(&dev.display_name);
-                                        ui.spacer();
-                                        let pct_text = match (
-                                            dev.percent,
-                                            Self::state_suffix(dev, low_threshold),
-                                        ) {
-                                            (Some(v), Some(state)) => format!("{v}% {state}"),
-                                            (Some(v), None) => format!("{v}%"),
-                                            (None, Some(state)) => format!("-- {state}"),
-                                            (None, None) => "--".to_string(),
-                                        };
-                                        ui.text(pct_text).mono();
-                                    });
-
-                                    let pct = dev.percent;
-                                    let charge = dev.charge_state;
-                                    let asleep = dev.asleep;
-                                    ui.canvas(320, 10).paint(move |p| {
-                                        let (w, h) = p.size();
-                                        let track = if settled {
-                                            p.theme().border
-                                        } else {
-                                            p.theme().border.alpha(0.99)
-                                        };
-                                        p.rounded(Rect::new(0.0, 0.0, w, h), h * 0.5, track);
-                                        if let Some(val) = pct {
-                                            let fill_w =
-                                                (w * (f32::from(val.min(100)) / 100.0)).max(h);
-                                            let color = Self::battery_color(
-                                                pct,
-                                                charge,
-                                                asleep,
-                                                low_threshold,
-                                                p.theme().accent,
-                                            );
-                                            p.rounded(Rect::new(0.0, 0.0, fill_w, h), h * 0.5, color);
-                                        }
-                                    });
-
-                                    let meta = match dev.voltage_mv {
-                                        Some(mv) => format!(
-                                            "{} / {} / {mv}mV",
-                                            Self::kind_label(dev.kind),
-                                            Self::conn_label(dev.connection)
-                                        ),
-                                        None => format!(
-                                            "{} / {}",
-                                            Self::kind_label(dev.kind),
-                                            Self::conn_label(dev.connection)
-                                        ),
+                            skin_card_shell(ui, skin, palette, None, 12.0, 6.0, false, |ui| {
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    ui.heading(&dev.display_name).text_color(palette.fg);
+                                    ui.spacer();
+                                    let pct_text = match (
+                                        dev.percent,
+                                        Self::state_suffix(dev, low_threshold),
+                                    ) {
+                                        (Some(v), Some(state)) => format!("{v}% {state}"),
+                                        (Some(v), None) => format!("{v}%"),
+                                        (None, Some(state)) => format!("-- {state}"),
+                                        (None, None) => "--".to_string(),
                                     };
-                                    ui.text(meta).muted();
+                                    ui.text(pct_text)
+                                        .mono()
+                                        .tabular_nums(true)
+                                        .text_color(palette.fg);
                                 });
+
+                                let pct = dev.percent;
+                                let charge = dev.charge_state;
+                                let asleep = dev.asleep;
+                                let bar_aria = format!(
+                                    "{} {}",
+                                    dev.display_name,
+                                    pct.map(|v| format!("{v}%"))
+                                        .unwrap_or_else(|| "未知".into())
+                                );
+                                ui.canvas(Sizing::FILL, bar_h)
+                                    .aria_label(bar_aria)
+                                    .paint(move |p| {
+                                        skins::paint_bar_indicator(
+                                            p,
+                                            skin,
+                                            &palette,
+                                            pct,
+                                            charge,
+                                            asleep,
+                                            low_threshold,
+                                            settled,
+                                        );
+                                    });
+
+                                let meta = match dev.voltage_mv {
+                                    Some(mv) => format!(
+                                        "{} / {} / {mv}mV",
+                                        Self::kind_label(dev.kind),
+                                        Self::conn_label(dev.connection)
+                                    ),
+                                    None => format!(
+                                        "{} / {}",
+                                        Self::kind_label(dev.kind),
+                                        Self::conn_label(dev.connection)
+                                    ),
+                                };
+                                ui.text(meta)
+                                    .text_sm()
+                                    .tabular_nums(true)
+                                    .text_color(palette.muted_fg);
                             });
                         });
                     }
@@ -1047,8 +1103,8 @@ impl BatteryUiApp {
                     ui.column()
                         .w_fill()
                         .px(20)
-                        .py(16)
-                        .gap(16)
+                        .py(12)
+                        .gap(12)
                         .children(|ui| match self.settings_tab {
                             SettingsTab::General => {
                                 self.render_general_tab(ui, &mut save_immediate, &mut save_debounced);
@@ -1168,6 +1224,86 @@ impl BatteryUiApp {
                         .changed()
                     {
                         *save_immediate = true;
+                    }
+                });
+            });
+
+            ui.separator();
+            let theme = ui.theme();
+            let is_dark = theme.is_dark();
+            let layout = self.config.layout;
+            let active_skin = self.config.skin;
+            let active_desc = skins::SKIN_OPTIONS
+                .iter()
+                .find(|(s, _, _)| *s == active_skin)
+                .map(|(_, _, desc)| *desc)
+                .unwrap_or("");
+            ui.column().w_fill().gap(8).children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text("显示皮肤").text_sm().font_semibold().muted();
+                    ui.spacer();
+                    ui.text(active_desc).text_sm().muted();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    for (skin, label, desc) in skins::SKIN_OPTIONS {
+                        let selected = active_skin == skin;
+                        let border_w = if selected { 2 } else { 1 };
+                        let border_color = if selected {
+                            theme.accent
+                        } else {
+                            theme.border
+                        };
+                        let hover_border = if selected {
+                            theme.accent
+                        } else {
+                            theme.border_strong
+                        };
+                        let bg_color = if selected {
+                            theme.accent.alpha(0.08)
+                        } else {
+                            theme.surface
+                        };
+                        let (preview_resp, card_resp) = ui
+                            .column()
+                            .w_fill()
+                            .p(4)
+                            .gap(4)
+                            .items_center()
+                            .bg(bg_color)
+                            .border(border_w, border_color)
+                            .rounded(theme.radius)
+                            .hover(|s| s.border(border_w, hover_border))
+                            .children_with_response(|ui| {
+                                let preview = ui
+                                    .canvas(Sizing::FILL, 44)
+                                    .focusable()
+                                    .keys(&[Key::Enter, Key::Space])
+                                    .rounded(theme.radius_sm)
+                                    .aria_role(Role::RadioButton)
+                                    .aria_label(format!("{label}皮肤：{desc}"))
+                                    .paint(move |p| {
+                                        skins::paint_skin_preview(p, skin, is_dark, layout);
+                                    });
+                                let text = ui.text(label).text_sm();
+                                if selected {
+                                    text.font_semibold().text_color(theme.foreground);
+                                } else {
+                                    text.muted();
+                                }
+                                preview
+                            });
+                        if card_resp.hovered() || preview_resp.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        ui.tooltip(&card_resp, format!("{label} — {desc}"));
+                        let activated = card_resp.clicked()
+                            || preview_resp.clicked()
+                            || ui.key_pressed_on(&preview_resp, Key::Enter)
+                            || ui.key_pressed_on(&preview_resp, Key::Space);
+                        if activated && self.config.skin != skin {
+                            self.config.skin = skin;
+                            *save_immediate = true;
+                        }
                     }
                 });
             });
@@ -2248,6 +2384,13 @@ mod tests {
             assert!(contrast(theme.accent_foreground, theme.accent) >= 4.5, "{name} accent_fg/accent");
             assert!(contrast(theme.danger, theme.surface) >= 4.5, "{name} danger/surface");
             assert!(contrast(theme.danger_foreground, theme.danger) >= 4.5, "{name} danger_fg/danger");
+            for skin in PopupSkin::ALL {
+                let sp = skins::skin_palette(skin, theme.is_dark());
+                assert!(
+                    contrast(theme.foreground, sp.panel_bg) >= 4.5,
+                    "{name} ghost header fg vs {skin:?} panel_bg"
+                );
+            }
             for kind in [
                 DeviceKind::Mouse,
                 DeviceKind::Keyboard,
@@ -2260,6 +2403,60 @@ mod tests {
                     contrast(series, theme.surface) >= 4.5,
                     "{name} chart {kind:?}/surface"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn all_skins_render_ring_bar_and_settle_cleanly() {
+        for dark in [false, true] {
+            let mut ctx = Context::new(if dark {
+                macos_dark_theme()
+            } else {
+                macos_light_theme()
+            });
+            ctx.set_themes(macos_light_theme(), macos_dark_theme());
+            ctx.set_system_dark(dark);
+            let mut target = Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 1.0)
+                .expect("offscreen target");
+            for layout in [PopupLayout::Ring, PopupLayout::Bar] {
+                let mut app = BatteryUiApp::new_live(sample_readings(), AppConfig::default(), false);
+                app.config.layout = layout;
+                for skin in PopupSkin::ALL {
+                    app.config.skin = skin;
+                    app.layered_settled = false;
+                    app.layered_settle_at = Some(Instant::now() + Duration::from_secs(10));
+
+                    // Frame 1: skin switch renders non-zero damage.
+                    let out1 = ctx.frame(&mut target, &mut app);
+                    assert!(
+                        out1.drawn && out1.damaged > 0.0,
+                        "skin={skin:?} layout={layout:?} dark={dark} initial draw"
+                    );
+
+                    // Frame 2: layout settle for Sizing::FILL canvases settles immediately.
+                    let _ = ctx.frame(&mut target, &mut app);
+
+                    // Frame 3: idle frame must have zero damage and no repaint.
+                    let out_idle = ctx.frame(&mut target, &mut app);
+                    assert_eq!(
+                        out_idle.damaged, 0.0,
+                        "skin={skin:?} layout={layout:?} dark={dark} idle damage"
+                    );
+                    assert!(
+                        !out_idle.repaint,
+                        "skin={skin:?} layout={layout:?} dark={dark} idle repaint"
+                    );
+
+                    // Frame 4: settle transition commits once.
+                    app.layered_settle_at = Some(Instant::now() - Duration::from_millis(1));
+                    let out_settle = ctx.frame(&mut target, &mut app);
+                    assert!(
+                        out_settle.drawn && out_settle.damaged > 0.0,
+                        "skin={skin:?} layout={layout:?} dark={dark} settle commit"
+                    );
+                    assert!(app.layered_settled);
+                }
             }
         }
     }

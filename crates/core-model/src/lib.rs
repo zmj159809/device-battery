@@ -102,6 +102,28 @@ pub enum PopupLayout {
     Bar,
 }
 
+/// Visual skin preset for the device battery popup display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupSkin {
+    #[default]
+    Classic,
+    Gauge,
+    Matrix,
+    Telemetry,
+    Soft,
+}
+
+impl PopupSkin {
+    pub const ALL: [Self; 5] = [
+        Self::Classic,
+        Self::Gauge,
+        Self::Matrix,
+        Self::Telemetry,
+        Self::Soft,
+    ];
+}
+
 /// Application theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -138,6 +160,8 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     #[serde(default)]
     pub layout: PopupLayout,
+    #[serde(default)]
+    pub skin: PopupSkin,
     #[serde(default)]
     pub tray_style: TrayIconStyle,
     /// Show separate tray icons per primary device (e.g., mouse + keyboard).
@@ -186,6 +210,7 @@ impl Default for AppConfig {
         Self {
             theme: ThemeMode::System,
             layout: PopupLayout::Ring,
+            skin: PopupSkin::Classic,
             tray_style: TrayIconStyle::Number,
             split_tray_icons: true,
             poll_interval_secs: default_poll_interval_secs(),

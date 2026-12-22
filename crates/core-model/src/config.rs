@@ -40,6 +40,7 @@ impl AppConfig {
         AppConfig {
             theme: self.theme,
             layout: self.layout,
+            skin: self.skin,
             tray_style: self.tray_style,
             split_tray_icons: self.split_tray_icons,
             poll_interval_secs: self
@@ -160,7 +161,7 @@ pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), CoreModelEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PopupLayout, ThemeMode, TrayIconStyle};
+    use crate::{PopupLayout, PopupSkin, ThemeMode, TrayIconStyle};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -274,6 +275,7 @@ mod tests {
         let mut cfg = AppConfig {
             theme: ThemeMode::Dark,
             layout: PopupLayout::Bar,
+            skin: PopupSkin::Matrix,
             tray_style: TrayIconStyle::IconAndNumber,
             split_tray_icons: false,
             poll_interval_secs: 5,
@@ -299,6 +301,7 @@ mod tests {
         let loaded = load_config_from(&path).expect("load saved config");
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert_eq!(loaded.layout, PopupLayout::Bar);
+        assert_eq!(loaded.skin, PopupSkin::Matrix);
         assert_eq!(loaded.tray_style, TrayIconStyle::IconAndNumber);
         assert!(!loaded.split_tray_icons);
         assert_eq!(loaded.poll_interval_secs, 10);
@@ -339,5 +342,25 @@ mod tests {
         let err = save_config_to(Path::new(""), &AppConfig::default())
             .expect_err("empty path must fail");
         assert!(matches!(err, CoreModelError::InvalidConfigPath { .. }));
+    }
+
+    #[test]
+    fn load_legacy_config_without_skin_defaults_to_classic() {
+        let dir = TempDir::new("legacy-no-skin");
+        let path = dir.path().join("config.toml");
+        let legacy = r#"
+theme = "dark"
+layout = "bar"
+tray_style = "number"
+split_tray_icons = true
+poll_interval_secs = 60
+low_battery_threshold = 20
+"#;
+        fs::write(&path, legacy).expect("write legacy config");
+
+        let loaded = load_config_from(&path).expect("legacy config should load");
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.layout, PopupLayout::Bar);
+        assert_eq!(loaded.skin, PopupSkin::Classic);
     }
 }
