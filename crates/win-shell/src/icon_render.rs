@@ -34,6 +34,15 @@ impl Rgba {
 
 const BADGE_BG: Rgba = Rgba::new(0x1E, 0x29, 0x3B, 0xFF);
 const BADGE_BORDER: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0x33);
+const MOUSE_BG: Rgba = Rgba::new(0x13, 0x28, 0x3F, 0xFF);
+const MOUSE_ACCENT: Rgba = Rgba::new(0x38, 0xBD, 0xF8, 0xFF);
+const KEYBOARD_BG: Rgba = Rgba::new(0x28, 0x1B, 0x42, 0xFF);
+const KEYBOARD_ACCENT: Rgba = Rgba::new(0xC0, 0x84, 0xFC, 0xFF);
+const HEADSET_BG: Rgba = Rgba::new(0x12, 0x2D, 0x2C, 0xFF);
+const HEADSET_ACCENT: Rgba = Rgba::new(0x2D, 0xD4, 0xBF, 0xFF);
+const GAMEPAD_BG: Rgba = Rgba::new(0x36, 0x1A, 0x29, 0xFF);
+const GAMEPAD_ACCENT: Rgba = Rgba::new(0xFB, 0x71, 0x85, 0xFF);
+const OTHER_ACCENT: Rgba = Rgba::new(0xCB, 0xD5, 0xE1, 0xFF);
 const TEXT_WHITE: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
 const ACCENT_CHARGING: Rgba = Rgba::new(0x22, 0xC5, 0x5E, 0xFF);
 const ACCENT_BOLT: Rgba = Rgba::new(0xFA, 0xCC, 0x15, 0xFF);
@@ -172,20 +181,24 @@ pub fn render_tray_icon_rgba(spec: &TrayIconSpec, style: TrayIconStyle, size: u3
     let mut canvas = Canvas::new(size);
     let radius = (size as f32 * 0.22).round().max(3.0);
 
-    let (accent, fg, border) = icon_colors(spec);
-    canvas.fill_rounded_badge(radius, BADGE_BG, border);
+    let (state_accent, fg, border, bg) = icon_colors(spec);
+    let (_, device_accent) = device_theme(spec.kind);
+    let strip_color = state_accent.unwrap_or(device_accent);
+    canvas.fill_rounded_badge(radius, bg, border);
 
     let label = format_label(spec);
     match style {
         TrayIconStyle::Number => {
-            let bar_h = (size / 10).clamp(2, 5) as i32;
-            let bar_margin = (size / 6).max(2) as i32;
-            let bar_w = (size as i32 - bar_margin * 2).max(4);
+            let show_strip = matches!(
+                spec.kind,
+                Some(DeviceKind::Mouse | DeviceKind::Keyboard | DeviceKind::Headset | DeviceKind::Gamepad)
+            ) || state_accent.is_some();
+            let bar_h = (size / 9).clamp(2, 5) as i32;
             let bar_y = size as i32 - bar_h - (size / 14).max(1) as i32;
-            if accent.is_some() {
-                canvas.fill_rect(bar_margin, bar_y, bar_w, bar_h, accent.unwrap_or(fg));
+            if show_strip {
+                draw_mini_device_strip(&mut canvas, spec.kind, bar_y, bar_h, strip_color, bg);
             }
-            let text_bottom = if accent.is_some() {
+            let text_bottom = if show_strip {
                 bar_y - 1
             } else {
                 size as i32 - 2
@@ -205,8 +218,7 @@ pub fn render_tray_icon_rgba(spec: &TrayIconSpec, style: TrayIconStyle, size: u3
         }
         TrayIconStyle::IconAndNumber => {
             let top_h = (size as f32 * 0.34).round().max(5.0) as i32;
-            let glyph_color = accent.unwrap_or(fg);
-            draw_device_glyph(&mut canvas, spec.kind, size as i32, 2, top_h, glyph_color);
+            draw_device_glyph(&mut canvas, spec.kind, size as i32, 2, top_h, strip_color);
             draw_fitted_text(
                 &mut canvas,
                 &label,
@@ -221,7 +233,16 @@ pub fn render_tray_icon_rgba(spec: &TrayIconSpec, style: TrayIconStyle, size: u3
             }
         }
         TrayIconStyle::IconOnly => {
-            draw_battery_icon(&mut canvas, spec, accent.unwrap_or(fg));
+            let has_device_glyph = matches!(
+                spec.kind,
+                Some(DeviceKind::Mouse | DeviceKind::Keyboard | DeviceKind::Headset | DeviceKind::Gamepad)
+            );
+            draw_battery_icon(&mut canvas, spec, strip_color, has_device_glyph);
+            if has_device_glyph {
+                let bottom_h = (size as f32 * 0.30).round().max(5.0) as i32;
+                let top_y = size as i32 - bottom_h - 1;
+                draw_device_glyph(&mut canvas, spec.kind, size as i32, top_y, bottom_h, strip_color);
+            }
         }
     }
 
@@ -311,17 +332,55 @@ pub fn rgba_to_hicon(image: &TrayIconRgba) -> Result<HICON, WinShellError> {
     result
 }
 
-fn icon_colors(spec: &TrayIconSpec) -> (Option<Rgba>, Rgba, Rgba) {
+fn device_theme(kind: Option<DeviceKind>) -> (Rgba, Rgba) {
+    match kind {
+        Some(DeviceKind::Mouse) => (MOUSE_BG, MOUSE_ACCENT),
+        Some(DeviceKind::Keyboard) => (KEYBOARD_BG, KEYBOARD_ACCENT),
+        Some(DeviceKind::Headset) => (HEADSET_BG, HEADSET_ACCENT),
+        Some(DeviceKind::Gamepad) => (GAMEPAD_BG, GAMEPAD_ACCENT),
+        Some(DeviceKind::Other) | None => (BADGE_BG, OTHER_ACCENT),
+    }
+}
+
+fn with_alpha(mut color: Rgba, alpha: u8) -> Rgba {
+    color.a = alpha;
+    color
+}
+
+fn icon_colors(spec: &TrayIconSpec) -> (Option<Rgba>, Rgba, Rgba, Rgba) {
+    let (bg, device_accent) = device_theme(spec.kind);
+    let device_border = match spec.kind {
+        Some(DeviceKind::Mouse | DeviceKind::Keyboard | DeviceKind::Headset | DeviceKind::Gamepad) => {
+            with_alpha(device_accent, 0xB8)
+        }
+        Some(DeviceKind::Other) | None => BADGE_BORDER,
+    };
+
     if spec.asleep {
-        (Some(ACCENT_ASLEEP), ACCENT_ASLEEP, Rgba::new(0x94, 0xA3, 0xB8, 0x88))
+        (
+            Some(ACCENT_ASLEEP),
+            ACCENT_ASLEEP,
+            Rgba::new(0x94, 0xA3, 0xB8, 0x88),
+            bg,
+        )
     } else if spec.charge_state == ChargeState::Charging {
-        (Some(ACCENT_CHARGING), TEXT_WHITE, Rgba::new(0x22, 0xC5, 0x5E, 0xAA))
+        (
+            Some(ACCENT_CHARGING),
+            TEXT_WHITE,
+            Rgba::new(0x22, 0xC5, 0x5E, 0xCC),
+            bg,
+        )
     } else if spec.low_battery {
-        (Some(ACCENT_LOW), TEXT_WHITE, Rgba::new(0xEF, 0x44, 0x44, 0xAA))
+        (
+            Some(ACCENT_LOW),
+            TEXT_WHITE,
+            Rgba::new(0xEF, 0x44, 0x44, 0xCC),
+            bg,
+        )
     } else if spec.charge_state == ChargeState::Full {
-        (Some(ACCENT_CHARGING), TEXT_WHITE, BADGE_BORDER)
+        (Some(ACCENT_CHARGING), TEXT_WHITE, device_border, bg)
     } else {
-        (None, TEXT_WHITE, BADGE_BORDER)
+        (None, TEXT_WHITE, device_border, bg)
     }
 }
 
@@ -382,6 +441,68 @@ fn draw_fitted_text(
     }
 }
 
+fn draw_mini_device_strip(
+    canvas: &mut Canvas,
+    kind: Option<DeviceKind>,
+    bar_y: i32,
+    bar_h: i32,
+    color: Rgba,
+    bg: Rgba,
+) {
+    let s = canvas.size as i32;
+    let mid_x = s / 2;
+    match kind {
+        Some(DeviceKind::Mouse) => {
+            // Compact centered mouse capsule with a scroll-wheel notch.
+            let w = (s * 3 / 8).clamp(6, 20);
+            let x = mid_x - w / 2;
+            canvas.fill_rect(x, bar_y, w, bar_h, color);
+            let notch_h = (bar_h - 1).max(1);
+            let notch_w = if w >= 12 { 2 } else { 1 };
+            canvas.fill_rect(mid_x - notch_w / 2, bar_y, notch_w, notch_h, bg);
+        }
+        Some(DeviceKind::Keyboard) => {
+            // Wide segmented keycap bar spanning most of the badge width.
+            let margin = (s / 8).max(2);
+            let total_w = (s - margin * 2).max(8);
+            let seg_count = if total_w >= 20 {
+                5
+            } else if total_w >= 14 {
+                4
+            } else {
+                3
+            };
+            let gap = if total_w >= 22 { 2 } else { 1 };
+            let seg_w = ((total_w - gap * (seg_count - 1)) / seg_count).max(2);
+            let used_w = seg_count * seg_w + (seg_count - 1) * gap;
+            let mut x = mid_x - used_w / 2;
+            for _ in 0..seg_count {
+                canvas.fill_rect(x, bar_y, seg_w, bar_h, color);
+                x += seg_w + gap;
+            }
+        }
+        Some(DeviceKind::Headset) => {
+            let margin = (s / 5).max(3);
+            let cup_w = (s / 7).clamp(2, 5);
+            canvas.fill_rect(margin, bar_y, cup_w, bar_h, color);
+            canvas.fill_rect(s - margin - cup_w, bar_y, cup_w, bar_h, color);
+            canvas.fill_rect(margin, bar_y + bar_h - 1, s - margin * 2, 1, color);
+        }
+        Some(DeviceKind::Gamepad) => {
+            let w = (s / 2).clamp(8, 22);
+            let x = mid_x - w / 2;
+            canvas.fill_rect(x, bar_y, w, (bar_h - 1).max(1), color);
+            canvas.fill_rect(x, bar_y, 2, bar_h, color);
+            canvas.fill_rect(x + w - 2, bar_y, 2, bar_h, color);
+        }
+        Some(DeviceKind::Other) | None => {
+            let margin = (s / 6).max(2);
+            let w = (s - margin * 2).max(4);
+            canvas.fill_rect(margin, bar_y, w, bar_h, color);
+        }
+    }
+}
+
 fn draw_device_glyph(
     canvas: &mut Canvas,
     kind: Option<DeviceKind>,
@@ -394,24 +515,38 @@ fn draw_device_glyph(
     let cy = top_y + area_h / 2;
     match kind {
         Some(DeviceKind::Mouse) => {
-            let w = (size / 4).clamp(5, 10);
-            let h = (area_h - 1).clamp(5, 10);
+            let w = (size / 4).clamp(5, 11);
+            let h = (area_h - 1).clamp(5, 11);
             let x = mid_x - w / 2;
             let y = cy - h / 2;
-            canvas.stroke_rect(x, y, w, h, 1, color);
+            canvas.stroke_rect(x + 1, y, (w - 2).max(3), h, 1, color);
+            canvas.fill_rect(x, y + 1, 1, (h - 2).max(3), color);
+            canvas.fill_rect(x + w - 1, y + 1, 1, (h - 2).max(3), color);
             canvas.fill_rect(mid_x, y + 1, 1, (h / 3).max(2), color);
         }
         Some(DeviceKind::Keyboard) => {
             let w = (size * 5 / 8).clamp(8, 28);
-            let h = (area_h - 2).clamp(4, 9);
+            let h = (area_h - 1).clamp(4, 9);
             let x = mid_x - w / 2;
             let y = cy - h / 2;
             canvas.stroke_rect(x, y, w, h, 1, color);
-            let dot_y = y + h / 2;
-            let mut dx = x + 2;
-            while dx < x + w - 2 {
-                canvas.fill_rect(dx, dot_y, 2, 1, color);
-                dx += 3;
+            if h >= 7 {
+                let row1_y = y + 2;
+                let row2_y = y + h - 3;
+                let mut dx = x + 2;
+                while dx < x + w - 2 {
+                    canvas.fill_rect(dx, row1_y, 2, 1, color);
+                    dx += 3;
+                }
+                let space_w = (w / 2).max(4);
+                canvas.fill_rect(mid_x - space_w / 2, row2_y, space_w, 1, color);
+            } else {
+                let dot_y = y + h / 2;
+                let mut dx = x + 2;
+                while dx < x + w - 2 {
+                    canvas.fill_rect(dx, dot_y, 2, 1, color);
+                    dx += 3;
+                }
             }
         }
         Some(DeviceKind::Headset) => {
@@ -459,14 +594,27 @@ fn draw_charging_bolt_badge(canvas: &mut Canvas) {
     canvas.draw_bitmap(bx, by, rows, w, scale, ACCENT_BOLT);
 }
 
-fn draw_battery_icon(canvas: &mut Canvas, spec: &TrayIconSpec, color: Rgba) {
+fn draw_battery_icon(
+    canvas: &mut Canvas,
+    spec: &TrayIconSpec,
+    color: Rgba,
+    shift_up_for_glyph: bool,
+) {
     let s = canvas.size as i32;
     let pad_x = (s / 8).max(2);
     let cap_w = (s / 12).clamp(2, 4);
     let body_w = (s - pad_x * 2 - cap_w - 1).max(8);
-    let body_h = (s * 46 / 100).clamp(8, 26);
+    let body_h = if shift_up_for_glyph {
+        (s * 38 / 100).clamp(6, 22)
+    } else {
+        (s * 46 / 100).clamp(8, 26)
+    };
     let body_x = pad_x;
-    let body_y = (s - body_h) / 2;
+    let body_y = if shift_up_for_glyph {
+        (s * 16 / 100).max(2)
+    } else {
+        (s - body_h) / 2
+    };
     let stroke = (s / 18).clamp(1, 2);
 
     canvas.stroke_rect(body_x, body_y, body_w, body_h, stroke, color);
@@ -697,6 +845,41 @@ mod tests {
                 );
                 assert_ne!(discharging.bgra, charging.bgra, "size={size} style={style:?}");
                 assert_ne!(full.bgra, charging.bgra, "size={size} style={style:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_and_keyboard_icons_are_distinct_across_all_styles_and_states() {
+        let states = [
+            (Some(72), ChargeState::Discharging, false, false),
+            (Some(72), ChargeState::Charging, false, false),
+            (Some(14), ChargeState::Discharging, false, true),
+            (Some(100), ChargeState::Full, false, false),
+            (None, ChargeState::Unknown, true, false),
+        ];
+        for size in [16u32, 24, 32] {
+            for style in [
+                TrayIconStyle::Number,
+                TrayIconStyle::IconAndNumber,
+                TrayIconStyle::IconOnly,
+            ] {
+                for (pct, charge, asleep, low) in states {
+                    let mut mouse = sample_spec(pct, charge, asleep, low);
+                    mouse.slot = TraySlot::Mouse;
+                    mouse.kind = Some(DeviceKind::Mouse);
+
+                    let mut kb = sample_spec(pct, charge, asleep, low);
+                    kb.slot = TraySlot::Keyboard;
+                    kb.kind = Some(DeviceKind::Keyboard);
+
+                    let mouse_img = render_tray_icon_rgba(&mouse, style, size);
+                    let kb_img = render_tray_icon_rgba(&kb, style, size);
+                    assert_ne!(
+                        mouse_img.bgra, kb_img.bgra,
+                        "mouse and keyboard must differ for size={size} style={style:?} charge={charge:?} asleep={asleep} low={low}"
+                    );
+                }
             }
         }
     }
