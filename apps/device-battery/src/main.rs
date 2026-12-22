@@ -2,8 +2,9 @@
 
 use core_model::{
     AlertTracker, AppConfig, BatteryAlertKind, BatteryReading, ChargeState, ConnectionKind,
-    DeviceKind, apply_device_overrides, default_config_path, load_config_or_default,
-    plan_tray_icons, save_config_to,
+    DeviceKind, HISTORY_RETENTION_SECS, HistorySample, HistoryStore, REPO_URL,
+    append_history_samples, apply_device_overrides, default_config_path, default_history_path,
+    load_config_or_default, load_history_from, plan_tray_icons, save_config_to, save_history_to,
 };
 use devices::default_providers;
 use devices::scheduler::{BatteryScheduler, SchedulerControl};
@@ -14,7 +15,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ui_cpui::{UiAction, UiEvent, Waker};
 use win_shell::{
     SingleInstanceGuard, TrayHost, is_launch_at_startup_enabled, set_launch_at_startup,
@@ -273,6 +274,11 @@ fn run_diagnose(out_path: Option<&str>) {
         Some(path) => load_config_or_default(path),
         None => (AppConfig::default(), None),
     };
+    let history_path = default_history_path();
+    let history_samples = history_path
+        .as_deref()
+        .map(|p| load_history_from(p, now_unix()).0.len())
+        .unwrap_or(0);
 
     let hid_interfaces: Vec<serde_json::Value> = match &hid {
         Ok(scan) => scan
@@ -335,6 +341,8 @@ fn run_diagnose(out_path: Option<&str>) {
             "tray_style": config.tray_style,
             "split_tray_icons": config.split_tray_icons,
             "poll_interval_secs": config.poll_interval_secs,
+            "history_interval_secs": config.history_interval_secs,
+            "history_samples": history_samples,
             "low_battery_threshold": config.low_battery_threshold,
             "charge_guard_percent": config.charge_guard_percent,
             "override_count": config.devices.len(),
@@ -422,12 +430,58 @@ fn run_watch(interval_secs: u64, max_polls: Option<usize>) {
     let _ = handle.join();
 }
 
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn demo_history(now: u64) -> Vec<HistorySample> {
+    let mut samples = Vec::with_capacity(122);
+    for step in 0..=60u64 {
+        let ts = now.saturating_sub((60 - step) * 120);
+        let mouse_pct = 96u8.saturating_sub((step / 5) as u8).clamp(84, 96);
+        samples.push(HistorySample {
+            timestamp_unix: ts,
+            device_id: "logi-046d-c547-slot1".into(),
+            display_name: "罗技无线鼠标".into(),
+            kind: DeviceKind::Mouse,
+            percent: mouse_pct,
+            charge_state: ChargeState::Discharging,
+            voltage_mv: Some(3980 + u16::from(mouse_pct.saturating_sub(84)) * 6),
+        });
+        let (kb_pct, kb_charge) = if step < 36 {
+            (
+                58u8.saturating_sub((step / 2) as u8).max(40),
+                ChargeState::Discharging,
+            )
+        } else {
+            (
+                40u8.saturating_add((step - 36) as u8).min(62),
+                ChargeState::Charging,
+            )
+        };
+        samples.push(HistorySample {
+            timestamp_unix: ts,
+            device_id: "aula-3554-fa09".into(),
+            display_name: "狼蛛无线键盘".into(),
+            kind: DeviceKind::Keyboard,
+            percent: kb_pct,
+            charge_state: kb_charge,
+            voltage_mv: None,
+        });
+    }
+    samples
+}
+
 fn run_demo(opaque: bool) {
     println!(
         "[device-battery] 正在打开 CPUI 演示窗口（居中显示，{}模式；按 Esc / 右上角 × / Ctrl+C 退出；可加 --opaque 切换标准边框）...",
         if opaque { "标准边框" } else { "透明圆角置顶" }
     );
     let _ = std::io::stdout().flush();
+    let now = now_unix();
     let preview = vec![
         BatteryReading {
             device_id: "logi-046d-c547-slot1".into(),
@@ -441,7 +495,7 @@ fn run_demo(opaque: bool) {
             vendor_id: Some(0x046D),
             product_id: Some(0xC547),
             provider: "logitech_hidpp".into(),
-            confirmed_at_unix: 0,
+            confirmed_at_unix: now,
         },
         BatteryReading {
             device_id: "aula-3554-fa09".into(),
@@ -455,10 +509,10 @@ fn run_demo(opaque: bool) {
             vendor_id: Some(0x3554),
             product_id: Some(0xFA09),
             provider: "aula_by_fa09".into(),
-            confirmed_at_unix: 0,
+            confirmed_at_unix: now,
         },
     ];
-    if let Err(err) = ui_cpui::run_demo(preview, AppConfig::default(), opaque) {
+    if let Err(err) = ui_cpui::run_demo(preview, demo_history(now), AppConfig::default(), opaque) {
         eprintln!("[device-battery] cpui 演示启动失败: {err}");
         std::process::exit(1);
     }
@@ -469,6 +523,8 @@ struct RuntimeState {
     config: AppConfig,
     raw_readings: Vec<BatteryReading>,
     alerts: AlertTracker,
+    history: HistoryStore,
+    history_epoch: u64,
 }
 
 fn send_ui_event(tx: &Sender<UiEvent>, waker_slot: &Arc<Mutex<Option<Waker>>>, event: UiEvent) {
@@ -511,6 +567,19 @@ fn run_tray(opaque: bool, start_visible: bool) {
     // Reflect actual Windows startup registry entry in settings.
     config.launch_at_startup = is_launch_at_startup_enabled();
 
+    let history_path = default_history_path();
+    let history_store = match &history_path {
+        Some(path) => {
+            let (store, warning) = load_history_from(path, now_unix());
+            if let Some(msg) = warning {
+                eprintln!("[device-battery] 历史记录加载警告: {msg}");
+            }
+            store
+        }
+        None => HistoryStore::new(),
+    };
+    let initial_history = history_store.samples().to_vec();
+
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiEvent>();
     let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
 
@@ -532,7 +601,10 @@ fn run_tray(opaque: bool, start_visible: bool) {
         config: config.clone(),
         raw_readings: Vec::new(),
         alerts: AlertTracker::new(),
+        history: history_store,
+        history_epoch: 0,
     }));
+    let history_io_lock = Arc::new(Mutex::new(()));
 
     let control = SchedulerControl::new();
     let wake_ctl = control.clone();
@@ -544,6 +616,8 @@ fn run_tray(opaque: bool, start_visible: bool) {
     let poll_tray = tray_handle.clone();
     let poll_tx = ui_tx.clone();
     let poll_waker = Arc::clone(&waker_slot);
+    let poll_history_path = history_path.clone();
+    let poll_history_io = Arc::clone(&history_io_lock);
     let scheduler = BatteryScheduler::new(default_providers());
     let poll_interval = Duration::from_secs(config.poll_interval_secs);
     let poller_handle = devices::scheduler::spawn_polling_loop(
@@ -551,7 +625,8 @@ fn run_tray(opaque: bool, start_visible: bool) {
         poll_interval,
         control.clone(),
         move |readings| {
-            let (icons, tray_style, alerts) = {
+            let now = now_unix();
+            let (icons, tray_style, alerts, recorded, compacted_snapshot, epoch) = {
                 let Ok(mut st) = poll_state.lock() else {
                     return;
                 };
@@ -560,8 +635,48 @@ fn run_tray(opaque: bool, start_visible: bool) {
                 let visible = apply_device_overrides(&readings, &st.config.devices);
                 let icons = plan_tray_icons(&visible, &st.config);
                 let alerts = st.alerts.evaluate(&visible, &st.config);
-                (icons, st.config.tray_style, alerts)
+                let recorded =
+                    st.history
+                        .record_readings(&readings, now, st.config.history_interval_secs);
+                let compacted = if !recorded.is_empty() && st.history.needs_compaction() {
+                    let _ = st.history.prune(now, HISTORY_RETENTION_SECS);
+                    Some(st.history.samples().to_vec())
+                } else {
+                    None
+                };
+                (
+                    icons,
+                    st.config.tray_style,
+                    alerts,
+                    recorded,
+                    compacted,
+                    st.history_epoch,
+                )
             };
+
+            let mut history_committed = false;
+            if (!recorded.is_empty() || compacted_snapshot.is_some())
+                && let Ok(_io_guard) = poll_history_io.lock()
+            {
+                let still_current = poll_state
+                    .lock()
+                    .map(|st| st.history_epoch == epoch)
+                    .unwrap_or(false);
+                if still_current {
+                    if let Some(path) = &poll_history_path {
+                        if let Some(snapshot) = compacted_snapshot {
+                            if let Err(err) = save_history_to(path, &snapshot) {
+                                eprintln!("[device-battery] 压缩历史记录失败: {err}");
+                            }
+                        } else if !recorded.is_empty()
+                            && let Err(err) = append_history_samples(path, &recorded)
+                        {
+                            eprintln!("[device-battery] 写入历史记录失败: {err}");
+                        }
+                    }
+                    history_committed = !recorded.is_empty();
+                }
+            }
 
             poll_tray.update_icons(icons, tray_style);
             for alert in alerts {
@@ -569,6 +684,9 @@ fn run_tray(opaque: bool, start_visible: bool) {
                 poll_tray.show_notification(&alert.title(), &alert.body(), is_warning);
             }
             send_ui_event(&poll_tx, &poll_waker, UiEvent::Readings(readings));
+            if history_committed {
+                send_ui_event(&poll_tx, &poll_waker, UiEvent::HistoryAppended(recorded));
+            }
         },
     );
 
@@ -576,6 +694,10 @@ fn run_tray(opaque: bool, start_visible: bool) {
     let action_tray = tray_handle.clone();
     let action_control = control.clone();
     let action_cfg_path = config_path.clone();
+    let action_history_path = history_path.clone();
+    let action_history_io = Arc::clone(&history_io_lock);
+    let action_tx = ui_tx.clone();
+    let action_waker = Arc::clone(&waker_slot);
     let on_action = move |action: UiAction| match action {
         UiAction::RefreshNow => {
             action_control.trigger_refresh();
@@ -605,6 +727,19 @@ fn run_tray(opaque: bool, start_visible: bool) {
             action_control.set_interval(Duration::from_secs(sanitized.poll_interval_secs));
             action_tray.update_icons(icons, tray_style);
         }
+        UiAction::ClearHistory => {
+            if let Ok(mut st) = action_state.lock() {
+                st.history.clear();
+                st.history_epoch = st.history_epoch.wrapping_add(1);
+            }
+            if let Ok(_io_guard) = action_history_io.lock()
+                && let Some(path) = &action_history_path
+                && let Err(err) = save_history_to(path, &[])
+            {
+                eprintln!("[device-battery] 清空历史记录失败: {err}");
+            }
+            send_ui_event(&action_tx, &action_waker, UiEvent::HistoryCleared);
+        }
         UiAction::Quit => {
             action_control.stop();
             action_tray.shutdown();
@@ -620,6 +755,7 @@ fn run_tray(opaque: bool, start_visible: bool) {
 
     if let Err(err) = ui_cpui::run_tray_app(
         Vec::new(),
+        initial_history,
         config,
         ui_rx,
         on_action,
@@ -653,7 +789,8 @@ fn print_help() {
          \t--opaque          使用标准不透明窗口边框\n\
          \t--start-visible   启动托盘模式时立即显示面板\n\
          \t--all             探测时显示全部 HID 接口\n\
-         \t--json            以 JSON 格式输出结果",
+         \t--json            以 JSON 格式输出结果\n\n\
+         项目仓库：{REPO_URL}",
         env!("CARGO_PKG_VERSION")
     );
 }
