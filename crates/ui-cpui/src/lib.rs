@@ -6,9 +6,9 @@ use core_model::{
     apply_device_overrides, default_config_path, default_history_path,
 };
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, ColorStop, FillRule, Font, GradientShape,
+    Align, App, AppControl, Appearance, Bitmap, Color, ColorStop, FillRule, Font, GradientShape,
     IconName, Key, LineCap, LineJoin, Monitor, Options, Path, Rect, Scrollbar, Sizing,
-    StrokeStyle, Ui, Window,
+    StrokeStyle, Theme, Ui, Window,
 };
 pub use cpui::Waker;
 use std::collections::{BTreeMap, BTreeSet};
@@ -219,6 +219,88 @@ fn with_app_icon(options: Options) -> Options {
     }
 }
 
+/// Classic macOS System Preferences light palette tuned for WCAG AA+ contrast.
+fn macos_light_theme() -> Theme {
+    Theme {
+        background: Color::hex(0xECECEC),
+        foreground: Color::hex(0x1D1D1F),
+        surface: Color::hex(0xFFFFFF),
+        muted: Color::hex(0xE0E0E5),
+        muted_foreground: Color::hex(0x515158),
+        border: Color::hex(0xD1D1D6),
+        border_strong: Color::hex(0xA9A9B2),
+        accent: Color::hex(0x0068D6),
+        accent_hover: Color::hex(0x0056B3),
+        accent_active: Color::hex(0x004494),
+        accent_foreground: Color::hex(0xFFFFFF),
+        secondary: Color::hex(0xE5E5EA),
+        secondary_foreground: Color::hex(0x1D1D1F),
+        danger: Color::hex(0xC92A2A),
+        danger_hover: Color::hex(0xA61E1E),
+        danger_active: Color::hex(0x8A1818),
+        danger_foreground: Color::hex(0xFFFFFF),
+        ring: Color::hex(0x0068D6).alpha(0.42),
+        shadow: Color::hex(0x000000).alpha(0.05),
+        selection: Color::hex(0x0068D6).alpha(0.20),
+        radius_sm: 5.0,
+        radius: 7.0,
+        radius_lg: 10.0,
+        control_height_sm: 24.0,
+        control_height: 28.0,
+        row_height: 30.0,
+        ..Theme::light()
+    }
+}
+
+/// Classic macOS System Preferences dark palette tuned for WCAG AA+ contrast.
+fn macos_dark_theme() -> Theme {
+    Theme {
+        background: Color::hex(0x1E1E1E),
+        foreground: Color::hex(0xF5F5F7),
+        surface: Color::hex(0x2C2C2E),
+        muted: Color::hex(0x252527),
+        muted_foreground: Color::hex(0xB0B0B8),
+        border: Color::hex(0x3D3D40),
+        border_strong: Color::hex(0x5A5A60),
+        accent: Color::hex(0x0969DA),
+        accent_hover: Color::hex(0x0550AE),
+        accent_active: Color::hex(0x033D8B),
+        accent_foreground: Color::hex(0xFFFFFF),
+        secondary: Color::hex(0x3A3A3D),
+        secondary_foreground: Color::hex(0xF5F5F7),
+        danger: Color::hex(0xFF6B6B),
+        danger_hover: Color::hex(0xFF8787),
+        danger_active: Color::hex(0xE03131),
+        danger_foreground: Color::hex(0x1E1E1E),
+        ring: Color::hex(0x409CFF).alpha(0.55),
+        shadow: Color::hex(0x000000).alpha(0.28),
+        selection: Color::hex(0x0A84FF).alpha(0.35),
+        radius_sm: 5.0,
+        radius: 7.0,
+        radius_lg: 10.0,
+        control_height_sm: 24.0,
+        control_height: 28.0,
+        row_height: 30.0,
+        ..Theme::dark()
+    }
+}
+
+/// Render a classic macOS grouped inset preference section with a concise heading above it.
+fn mac_section(ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.text(title).text_sm().font_semibold().muted();
+        ui.column()
+            .w_fill()
+            .px(16)
+            .py(14)
+            .gap(10)
+            .bg_surface()
+            .bordered()
+            .rounded_lg()
+            .children(body);
+    });
+}
+
 impl BatteryUiApp {
     pub fn new(readings: Vec<BatteryReading>, config: AppConfig) -> Self {
         let config = config.sanitized();
@@ -371,11 +453,12 @@ impl BatteryUiApp {
     fn settings_options() -> Options {
         with_app_icon(
             Options::new("设备电量 - 设置")
-                .size(540, 620)
-                .min_size(480, 480)
+                .size(560, 640)
+                .min_size(500, 520)
                 .resizable(false)
                 .centered()
-                .focused(true),
+                .focused(true)
+                .themes(macos_light_theme(), macos_dark_theme()),
         )
     }
 
@@ -935,67 +1018,94 @@ impl BatteryUiApp {
         let mut save_immediate = false;
         let mut save_debounced = false;
         let device_list = self.collect_settings_device_ids();
+        let bg = ui.theme().background;
+        let toolbar_bg = if ui.theme().is_dark() {
+            Color::hex(0x262628)
+        } else {
+            Color::hex(0xF6F6F6)
+        };
 
-        ui.column().fill().p(18).gap(12).children(|ui| {
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.title("设置");
-                ui.spacer();
-                ui.text(format!("Device Battery v{}", env!("CARGO_PKG_VERSION")))
-                    .muted();
-            });
-
-            ui.tabs(&mut self.settings_tab, &SETTINGS_TABS).line();
+        ui.column().fill().bg(bg).gap(0).children(|ui| {
+            // Classic macOS preferences toolbar with centered segmented tab bar.
+            ui.row()
+                .w_fill()
+                .px(20)
+                .py(10)
+                .bg(toolbar_bg)
+                .justify_center()
+                .items_center()
+                .children(|ui| {
+                    ui.tabs(&mut self.settings_tab, &SETTINGS_TABS);
+                });
+            ui.separator();
 
             ui.scroll()
                 .w_fill()
                 .fill()
                 .scrollbar(Scrollbar::Auto)
                 .children(|ui| {
-                    ui.column().w_fill().gap(14).children(|ui| match self.settings_tab {
-                        SettingsTab::General => {
-                            self.render_general_tab(ui, &mut save_immediate, &mut save_debounced);
-                        }
-                        SettingsTab::Devices => {
-                            self.render_devices_tab(
-                                ui,
-                                device_list,
-                                &mut save_immediate,
-                                &mut save_debounced,
-                            );
-                        }
-                        SettingsTab::History => {
-                            self.render_history_tab(ui, &mut save_immediate);
-                        }
-                        SettingsTab::About => {
-                            self.render_about_tab(ui);
-                        }
-                    });
+                    ui.column()
+                        .w_fill()
+                        .px(20)
+                        .py(16)
+                        .gap(16)
+                        .children(|ui| match self.settings_tab {
+                            SettingsTab::General => {
+                                self.render_general_tab(ui, &mut save_immediate, &mut save_debounced);
+                            }
+                            SettingsTab::Devices => {
+                                self.render_devices_tab(
+                                    ui,
+                                    device_list,
+                                    &mut save_immediate,
+                                    &mut save_debounced,
+                                );
+                            }
+                            SettingsTab::History => {
+                                self.render_history_tab(ui, &mut save_immediate);
+                            }
+                            SettingsTab::About => {
+                                self.render_about_tab(ui);
+                            }
+                        });
                 });
 
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if self.mode == RunMode::Tray && ui.button("退出程序").ghost().clicked() {
-                    self.quitting = true;
-                    self.flush_config();
-                    self.emit(UiAction::Quit);
-                    ui.quit();
-                    return;
-                }
-                ui.spacer();
-                if ui.button("恢复默认").ghost().clicked() {
-                    let devices = std::mem::take(&mut self.config.devices);
-                    self.config = AppConfig {
-                        devices,
-                        ..AppConfig::default()
-                    };
-                    ui.set_appearance(Self::to_appearance(self.config.theme));
-                    self.last_applied_theme = Some(self.config.theme);
-                    save_immediate = true;
-                }
-                if ui.button("完成").primary().clicked() {
-                    self.flush_config();
-                    ui.close_window();
-                }
-            });
+            ui.separator();
+            ui.row()
+                .w_fill()
+                .px(20)
+                .py(12)
+                .gap(8)
+                .bg(toolbar_bg)
+                .items_center()
+                .children(|ui| {
+                    ui.text(format!("Device Battery v{}", env!("CARGO_PKG_VERSION")))
+                        .text_sm()
+                        .tabular_nums(true)
+                        .muted();
+                    ui.spacer();
+                    if self.mode == RunMode::Tray && ui.button("退出程序").ghost().clicked() {
+                        self.quitting = true;
+                        self.flush_config();
+                        self.emit(UiAction::Quit);
+                        ui.quit();
+                        return;
+                    }
+                    if ui.button("恢复默认").clicked() {
+                        let devices = std::mem::take(&mut self.config.devices);
+                        self.config = AppConfig {
+                            devices,
+                            ..AppConfig::default()
+                        };
+                        ui.set_appearance(Self::to_appearance(self.config.theme));
+                        self.last_applied_theme = Some(self.config.theme);
+                        save_immediate = true;
+                    }
+                    if ui.button("完成").primary().clicked() {
+                        self.flush_config();
+                        ui.close_window();
+                    }
+                });
         });
 
         if save_immediate {
@@ -1011,68 +1121,107 @@ impl BatteryUiApp {
         save_immediate: &mut bool,
         save_debounced: &mut bool,
     ) {
-        ui.form().children(|ui| {
-            ui.field("外观主题").children(|ui| {
-                if ui
-                    .select(&mut self.config.theme, &APPEARANCE_OPTIONS)
-                    .changed()
-                {
-                    ui.set_appearance(Self::to_appearance(self.config.theme));
-                    self.last_applied_theme = Some(self.config.theme);
-                    *save_immediate = true;
-                }
+        mac_section(ui, "外观与显示", |ui| {
+            ui.form().children(|ui| {
+                ui.field("外观主题").children(|ui| {
+                    let changed = ui
+                        .segmented(&mut self.config.theme)
+                        .small()
+                        .aria_label("外观主题")
+                        .children(|g| {
+                            for (value, label) in APPEARANCE_OPTIONS {
+                                g.item(value, label);
+                            }
+                        });
+                    if changed {
+                        ui.set_appearance(Self::to_appearance(self.config.theme));
+                        self.last_applied_theme = Some(self.config.theme);
+                        *save_immediate = true;
+                    }
+                });
+                ui.field("面板布局").children(|ui| {
+                    let changed = ui
+                        .segmented(&mut self.config.layout)
+                        .small()
+                        .aria_label("主面板布局")
+                        .children(|g| {
+                            for (value, label) in LAYOUT_OPTIONS {
+                                g.item(value, label);
+                            }
+                        });
+                    if changed {
+                        *save_immediate = true;
+                    }
+                });
+                ui.field("托盘样式").children(|ui| {
+                    if ui
+                        .select(&mut self.config.tray_style, &TRAY_STYLE_OPTIONS)
+                        .changed()
+                    {
+                        *save_immediate = true;
+                    }
+                });
+                ui.separator();
+                ui.field("独立图标").children(|ui| {
+                    if ui
+                        .switch(&mut self.config.split_tray_icons, "鼠标/键盘分别显示托盘图标")
+                        .changed()
+                    {
+                        *save_immediate = true;
+                    }
+                });
             });
-            ui.field("主面板布局").children(|ui| {
-                if ui
-                    .select(&mut self.config.layout, &LAYOUT_OPTIONS)
-                    .changed()
-                {
-                    *save_immediate = true;
-                }
+        });
+
+        mac_section(ui, "电量监测与提醒", |ui| {
+            ui.form().children(|ui| {
+                ui.field("轮询间隔").children(|ui| {
+                    if ui
+                        .select(&mut self.config.poll_interval_secs, &POLL_INTERVAL_OPTIONS)
+                        .changed()
+                    {
+                        *save_immediate = true;
+                    }
+                });
+                ui.field("低电阈值").children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        let mut val = u32::from(self.config.low_battery_threshold);
+                        if ui
+                            .slider(&mut val, 5..=40)
+                            .aria_label("低电提醒阈值")
+                            .changed()
+                        {
+                            self.config.low_battery_threshold = val as u8;
+                            *save_debounced = true;
+                        }
+                        ui.text(format!("{}%", self.config.low_battery_threshold))
+                            .tabular_nums(true)
+                            .text_align(Align::End)
+                            .w(40);
+                    });
+                });
+                ui.field("充电上限").children(|ui| {
+                    if ui
+                        .select(&mut self.config.charge_guard_percent, &CHARGE_GUARD_OPTIONS)
+                        .changed()
+                    {
+                        *save_immediate = true;
+                    }
+                });
             });
-            ui.field("托盘图标样式").children(|ui| {
-                if ui
-                    .select(&mut self.config.tray_style, &TRAY_STYLE_OPTIONS)
-                    .changed()
-                {
-                    *save_immediate = true;
-                }
+        });
+
+        mac_section(ui, "系统", |ui| {
+            ui.form().children(|ui| {
+                ui.field("开机启动").children(|ui| {
+                    if ui
+                        .switch(&mut self.config.launch_at_startup, "登录 Windows 时自动启动")
+                        .changed()
+                    {
+                        *save_immediate = true;
+                    }
+                });
             });
-            ui.field("轮询间隔").children(|ui| {
-                if ui
-                    .select(&mut self.config.poll_interval_secs, &POLL_INTERVAL_OPTIONS)
-                    .changed()
-                {
-                    *save_immediate = true;
-                }
-            });
-            ui.field("低电提醒阈值 (%)").children(|ui| {
-                let mut val = u32::from(self.config.low_battery_threshold);
-                if ui.slider(&mut val, 5..=40).changed() {
-                    self.config.low_battery_threshold = val as u8;
-                    *save_debounced = true;
-                }
-            });
-            ui.field("充电上限提醒").children(|ui| {
-                if ui
-                    .select(&mut self.config.charge_guard_percent, &CHARGE_GUARD_OPTIONS)
-                    .changed()
-                {
-                    *save_immediate = true;
-                }
-            });
-            if ui
-                .switch(&mut self.config.split_tray_icons, "鼠标/键盘独立托盘图标")
-                .changed()
-            {
-                *save_immediate = true;
-            }
-            if ui
-                .switch(&mut self.config.launch_at_startup, "开机自动启动")
-                .changed()
-            {
-                *save_immediate = true;
-            }
         });
     }
 
@@ -1084,7 +1233,7 @@ impl BatteryUiApp {
         save_debounced: &mut bool,
     ) {
         if device_list.is_empty() {
-            ui.card().w_fill().children(|ui| {
+            mac_section(ui, "无线外设", |ui| {
                 ui.text("暂未发现可配置的无线外设").muted();
             });
             return;
@@ -1100,78 +1249,95 @@ impl BatteryUiApp {
                 let mut visible = !entry.hidden;
                 let mut order = entry.sort_order.unwrap_or(0);
 
-                ui.card().w_fill().children(|ui| {
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.row().w_fill().items_center().gap(6).children(|ui| {
-                            ui.text(&original_name).muted().truncate();
+                ui.column()
+                    .w_fill()
+                    .px(16)
+                    .py(12)
+                    .gap(10)
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text(&original_name).font_semibold().truncate();
                             ui.spacer();
-                            if ui.switch(&mut visible, "显示").changed() {
+                            if ui
+                                .switch(&mut visible, "显示")
+                                .aria_label(format!("显示 {original_name}"))
+                                .changed()
+                            {
                                 entry.hidden = !visible;
                                 *save_immediate = true;
                             }
                         });
-                        ui.row().w_fill().items_center().gap(6).children(|ui| {
-                            if ui
-                                .text_input(&mut alias_buf)
-                                .placeholder(&original_name)
-                                .changed()
-                            {
-                                let trimmed = alias_buf.trim();
-                                entry.alias = if trimmed.is_empty() {
-                                    None
-                                } else {
-                                    Some(trimmed.to_string())
-                                };
-                                *save_debounced = true;
-                            }
-                            if ui
-                                .button("↑")
-                                .small()
-                                .ghost()
-                                .tooltip("排序靠前")
-                                .clicked()
-                            {
-                                order = order.saturating_sub(1);
-                                entry.sort_order = Some(order);
-                                *save_immediate = true;
-                            }
-                            if ui
-                                .button("↓")
-                                .small()
-                                .ghost()
-                                .tooltip("排序靠后")
-                                .clicked()
-                            {
-                                order = order.saturating_add(1);
-                                entry.sort_order = Some(order);
-                                *save_immediate = true;
-                            }
+                        ui.separator();
+                        ui.form().children(|ui| {
+                            ui.field("显示名称").children(|ui| {
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                    if ui
+                                        .text_input(&mut alias_buf)
+                                        .placeholder(&original_name)
+                                        .changed()
+                                    {
+                                        let trimmed = alias_buf.trim();
+                                        entry.alias = if trimmed.is_empty() {
+                                            None
+                                        } else {
+                                            Some(trimmed.to_string())
+                                        };
+                                        *save_debounced = true;
+                                    }
+                                    if ui
+                                        .button("↑")
+                                        .small()
+                                        .aria_label(format!("{original_name} 排序靠前"))
+                                        .tooltip("排序靠前")
+                                        .clicked()
+                                    {
+                                        order = order.saturating_sub(1);
+                                        entry.sort_order = Some(order);
+                                        *save_immediate = true;
+                                    }
+                                    if ui
+                                        .button("↓")
+                                        .small()
+                                        .aria_label(format!("{original_name} 排序靠后"))
+                                        .tooltip("排序靠后")
+                                        .clicked()
+                                    {
+                                        order = order.saturating_add(1);
+                                        entry.sort_order = Some(order);
+                                        *save_immediate = true;
+                                    }
+                                });
+                            });
                         });
                     });
-                });
             });
         }
     }
 
     fn render_history_tab(&mut self, ui: &mut Ui<'_>, save_immediate: &mut bool) {
-        ui.form().children(|ui| {
-            ui.field("记录打点间隔").children(|ui| {
-                if ui
-                    .select(&mut self.config.history_interval_secs, &HISTORY_INTERVAL_OPTIONS)
-                    .changed()
-                {
-                    *save_immediate = true;
-                }
+        mac_section(ui, "采集设置", |ui| {
+            ui.form().children(|ui| {
+                ui.field("打点间隔").children(|ui| {
+                    if ui
+                        .select(&mut self.config.history_interval_secs, &HISTORY_INTERVAL_OPTIONS)
+                        .changed()
+                    {
+                        *save_immediate = true;
+                    }
+                });
             });
+            if self.config.history_interval_secs < self.config.poll_interval_secs {
+                ui.text(format!(
+                    "提示：当前硬件轮询间隔为 {} 秒，实际打点频率不会高于轮询间隔",
+                    self.config.poll_interval_secs
+                ))
+                .text_sm()
+                .muted();
+            }
         });
-
-        if self.config.history_interval_secs < self.config.poll_interval_secs {
-            ui.text(format!(
-                "提示：当前硬件轮询间隔为 {} 秒，实际打点频率不会高于轮询间隔",
-                self.config.poll_interval_secs
-            ))
-            .muted();
-        }
 
         let device_options = self.collect_history_device_options();
         if self.history_device_filter.is_some()
@@ -1183,16 +1349,20 @@ impl BatteryUiApp {
         }
 
         ui.row().w_fill().items_center().gap(8).children(|ui| {
-            ui.segmented(&mut self.history_range).small().children(|g| {
-                g.item(HistoryRange::Hour1, "1小时");
-                g.item(HistoryRange::Hour6, "6小时");
-                g.item(HistoryRange::Hour24, "24小时");
-                g.item(HistoryRange::Day7, "7天");
-            });
+            ui.segmented(&mut self.history_range)
+                .small()
+                .aria_label("历史时间范围")
+                .children(|g| {
+                    g.item(HistoryRange::Hour1, "1小时");
+                    g.item(HistoryRange::Hour6, "6小时");
+                    g.item(HistoryRange::Hour24, "24小时");
+                    g.item(HistoryRange::Day7, "7天");
+                });
             ui.spacer();
             ui.select(&mut self.history_device_filter, &device_options)
                 .small()
-                .w(150);
+                .w(150)
+                .aria_label("筛选设备");
         });
 
         let window_end = current_unix_secs();
@@ -1200,6 +1370,7 @@ impl BatteryUiApp {
         let span = (window_end.saturating_sub(window_start)).max(1) as f32;
         let show_date = self.history_range == HistoryRange::Day7;
         let tz_offset = local_tz_offset_secs();
+        let is_dark = ui.theme().is_dark();
 
         let mut grouped: BTreeMap<String, ChartSeries> = BTreeMap::new();
         for s in &self.history {
@@ -1213,7 +1384,7 @@ impl BatteryUiApp {
             }
             let entry = grouped.entry(s.device_id.clone()).or_insert_with(|| ChartSeries {
                 name: self.resolved_device_name(&s.device_id, &s.display_name),
-                color: device_series_color(s.kind),
+                color: device_series_color(s.kind, is_dark),
                 points: Vec::new(),
             });
             entry.points.push(ChartPoint {
@@ -1225,143 +1396,184 @@ impl BatteryUiApp {
         let series_list: Vec<ChartSeries> = grouped.into_values().collect();
         let total_points: usize = series_list.iter().map(|s| s.points.len()).sum();
 
+        let mut min_pct = u8::MAX;
+        let mut max_pct = u8::MIN;
+        let mut latest_ts = 0u64;
+        let mut latest_pct = 0u8;
+        for series in &series_list {
+            for pt in &series.points {
+                min_pct = min_pct.min(pt.percent);
+                max_pct = max_pct.max(pt.percent);
+                if pt.timestamp_unix >= latest_ts {
+                    latest_ts = pt.timestamp_unix;
+                    latest_pct = pt.percent;
+                }
+            }
+        }
+
         if total_points == 0 {
-            ui.card().w_fill().children(|ui| {
-                ui.column().w_fill().p(24).items_center().children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(28)
+                .items_center()
+                .bg_surface()
+                .bordered()
+                .rounded_lg()
+                .children(|ui| {
                     ui.text("暂无该时间范围的历史电量数据，将按打点间隔自动记录")
                         .muted();
                 });
-            });
         } else {
             let chart_series = series_list.clone();
-            ui.card().w_fill().children(|ui| {
-                ui.canvas(Sizing::FILL, 210).paint(move |p| {
-                    let (w, h) = p.size();
-                    if w < 60.0 || h < 50.0 {
-                        return;
-                    }
-                    let pad_left = 38.0;
-                    let pad_right = 12.0;
-                    let pad_top = 12.0;
-                    let pad_bottom = 24.0;
-                    let px = pad_left;
-                    let py = pad_top;
-                    let pw = (w - pad_left - pad_right).max(1.0);
-                    let ph = (h - pad_top - pad_bottom).max(1.0);
-
-                    let theme = p.theme();
-                    let grid_color = theme.border.alpha(0.65);
-                    let axis_color = theme.border_strong;
-                    let label_color = theme.muted_foreground;
-                    let label_font = Font::mono(10.0);
-
-                    for pct in [0u8, 25, 50, 75, 100] {
-                        let y = py + ph * (1.0 - f32::from(pct) / 100.0);
-                        let color = if pct == 0 { axis_color } else { grid_color };
-                        p.line((px, y), (px + pw, y), 1.0, color);
-                        if matches!(pct, 0 | 50 | 100) {
-                            let label = format!("{pct}%");
-                            let lw = p.measure(label_font, &label);
-                            p.text(label_font, (px - lw - 6.0, y - 6.0), label, label_color);
-                        }
-                    }
-                    p.line((px, py), (px, py + ph), 1.0, axis_color);
-
-                    let mid_ts = window_start + window_end.saturating_sub(window_start) / 2;
-                    let ticks = [
-                        (window_start, 0.0_f32),
-                        (mid_ts, 0.5_f32),
-                        (window_end, 1.0_f32),
-                    ];
-                    for (ts, align) in ticks {
-                        let label = format_axis_time(ts, tz_offset, show_date);
-                        let lw = p.measure(label_font, &label);
-                        let x = (px + pw * align - lw * align).clamp(px, (w - lw).max(px));
-                        p.text(label_font, (x, py + ph + 6.0), label, label_color);
-                    }
-
-                    let single_series = chart_series.len() == 1;
-                    let plot_bounds = Rect::new(px, py, pw, ph);
-                    let charge_ring = Color::hex(0xFACC15);
-
-                    for series in &chart_series {
-                        if series.points.is_empty() {
-                            continue;
-                        }
-                        let coords: Vec<(f32, f32, bool)> = series
-                            .points
-                            .iter()
-                            .map(|pt| {
-                                let frac = (pt.timestamp_unix.saturating_sub(window_start) as f32
-                                    / span)
-                                    .clamp(0.0, 1.0);
-                                let x = px + pw * frac;
-                                let y = py + ph * (1.0 - f32::from(pt.percent) / 100.0);
-                                (x, y, pt.charging)
-                            })
-                            .collect();
-
-                        if coords.len() >= 2 {
-                            let mut line = Path::new();
-                            line.move_to(coords[0].0, coords[0].1);
-                            for &(x, y, _) in &coords[1..] {
-                                line.line_to(x, y);
+            let chart_aria = format!(
+                "历史电量折线图，共 {} 台设备、{total_points} 个采样点，最低 {min_pct}%，最高 {max_pct}%，最新 {latest_pct}%",
+                series_list.len()
+            );
+            ui.column()
+                .w_fill()
+                .p(12)
+                .bg_surface()
+                .bordered()
+                .rounded_lg()
+                .children(|ui| {
+                    ui.canvas(Sizing::FILL, 210)
+                        .aria_label(chart_aria)
+                        .paint(move |p| {
+                            let (w, h) = p.size();
+                            if w < 60.0 || h < 50.0 {
+                                return;
                             }
+                            let pad_left = 38.0;
+                            let pad_right = 12.0;
+                            let pad_top = 12.0;
+                            let pad_bottom = 24.0;
+                            let px = pad_left;
+                            let py = pad_top;
+                            let pw = (w - pad_left - pad_right).max(1.0);
+                            let ph = (h - pad_top - pad_bottom).max(1.0);
 
-                            if single_series {
-                                let mut area = Path::new();
-                                area.move_to(coords[0].0, py + ph);
-                                for &(x, y, _) in &coords {
-                                    area.line_to(x, y);
+                            let theme = p.theme();
+                            let grid_color = theme.border.alpha(0.75);
+                            let axis_color = theme.border_strong;
+                            let label_color = theme.muted_foreground;
+                            let label_font = Font::mono(10.5);
+
+                            for pct in [0u8, 25, 50, 75, 100] {
+                                let y = py + ph * (1.0 - f32::from(pct) / 100.0);
+                                let color = if pct == 0 { axis_color } else { grid_color };
+                                p.line((px, y), (px + pw, y), 1.0, color);
+                                if matches!(pct, 0 | 50 | 100) {
+                                    let label = format!("{pct}%");
+                                    let lw = p.measure(label_font, &label);
+                                    p.text(
+                                        label_font,
+                                        (px - lw - 6.0, y - 6.0),
+                                        label,
+                                        label_color,
+                                    );
                                 }
-                                if let Some(&(last_x, _, _)) = coords.last() {
-                                    area.line_to(last_x, py + ph);
+                            }
+                            p.line((px, py), (px, py + ph), 1.0, axis_color);
+
+                            let mid_ts =
+                                window_start + window_end.saturating_sub(window_start) / 2;
+                            let ticks = [
+                                (window_start, 0.0_f32),
+                                (mid_ts, 0.5_f32),
+                                (window_end, 1.0_f32),
+                            ];
+                            for (ts, align) in ticks {
+                                let label = format_axis_time(ts, tz_offset, show_date);
+                                let lw = p.measure(label_font, &label);
+                                let x =
+                                    (px + pw * align - lw * align).clamp(px, (w - lw).max(px));
+                                p.text(label_font, (x, py + ph + 6.0), label, label_color);
+                            }
+
+                            let single_series = chart_series.len() == 1;
+                            let plot_bounds = Rect::new(px, py, pw, ph);
+                            let charge_ring = Color::hex(0xFACC15);
+
+                            for series in &chart_series {
+                                if series.points.is_empty() {
+                                    continue;
                                 }
-                                area.close();
-                                let stops = [
-                                    ColorStop::new(series.color.alpha(0.24), 0.0),
-                                    ColorStop::new(series.color.alpha(0.02), 1.0),
-                                ];
-                                p.fill_path_gradient(
-                                    &area,
-                                    FillRule::NonZero,
-                                    GradientShape::Linear(180.0),
-                                    &stops,
-                                    plot_bounds,
-                                );
-                            }
+                                let coords: Vec<(f32, f32, bool)> = series
+                                    .points
+                                    .iter()
+                                    .map(|pt| {
+                                        let frac = (pt.timestamp_unix.saturating_sub(window_start)
+                                            as f32
+                                            / span)
+                                            .clamp(0.0, 1.0);
+                                        let x = px + pw * frac;
+                                        let y = py + ph * (1.0 - f32::from(pt.percent) / 100.0);
+                                        (x, y, pt.charging)
+                                    })
+                                    .collect();
 
-                            p.stroke_path(
-                                &line,
-                                StrokeStyle::new(2.0)
-                                    .cap(LineCap::Round)
-                                    .join(LineJoin::Round),
-                                series.color,
-                            );
-                        }
+                                if coords.len() >= 2 {
+                                    let mut line = Path::new();
+                                    line.move_to(coords[0].0, coords[0].1);
+                                    for &(x, y, _) in &coords[1..] {
+                                        line.line_to(x, y);
+                                    }
 
-                        let dense = coords.len() > 60;
-                        let charge_step = (coords.len() / 60).max(1);
-                        let last_idx = coords.len() - 1;
-                        for (idx, &(x, y, charging)) in coords.iter().enumerate() {
-                            let is_endpoint = idx == 0 || idx == last_idx;
-                            let show_charging = charging && (!dense || idx % charge_step == 0);
-                            if dense && !is_endpoint && !show_charging {
-                                continue;
+                                    if single_series {
+                                        let mut area = Path::new();
+                                        area.move_to(coords[0].0, py + ph);
+                                        for &(x, y, _) in &coords {
+                                            area.line_to(x, y);
+                                        }
+                                        if let Some(&(last_x, _, _)) = coords.last() {
+                                            area.line_to(last_x, py + ph);
+                                        }
+                                        area.close();
+                                        let stops = [
+                                            ColorStop::new(series.color.alpha(0.24), 0.0),
+                                            ColorStop::new(series.color.alpha(0.02), 1.0),
+                                        ];
+                                        p.fill_path_gradient(
+                                            &area,
+                                            FillRule::NonZero,
+                                            GradientShape::Linear(180.0),
+                                            &stops,
+                                            plot_bounds,
+                                        );
+                                    }
+
+                                    p.stroke_path(
+                                        &line,
+                                        StrokeStyle::new(2.0)
+                                            .cap(LineCap::Round)
+                                            .join(LineJoin::Round),
+                                        series.color,
+                                    );
+                                }
+
+                                let dense = coords.len() > 60;
+                                let charge_step = (coords.len() / 60).max(1);
+                                let last_idx = coords.len() - 1;
+                                for (idx, &(x, y, charging)) in coords.iter().enumerate() {
+                                    let is_endpoint = idx == 0 || idx == last_idx;
+                                    let show_charging =
+                                        charging && (!dense || idx % charge_step == 0);
+                                    if dense && !is_endpoint && !show_charging {
+                                        continue;
+                                    }
+                                    let r = if is_endpoint { 3.2 } else { 2.5 };
+                                    if charging {
+                                        p.circle((x, y), r + 1.8, 1.5, charge_ring);
+                                    }
+                                    p.rounded(
+                                        Rect::new(x - r, y - r, r * 2.0, r * 2.0),
+                                        r,
+                                        series.color,
+                                    );
+                                }
                             }
-                            let r = if is_endpoint { 3.2 } else { 2.5 };
-                            if charging {
-                                p.circle((x, y), r + 1.8, 1.5, charge_ring);
-                            }
-                            p.rounded(
-                                Rect::new(x - r, y - r, r * 2.0, r * 2.0),
-                                r,
-                                series.color,
-                            );
-                        }
-                    }
+                        });
                 });
-            });
 
             // Legend + summary statistics
             ui.row().w_fill().items_center().gap(10).children(|ui| {
@@ -1372,33 +1584,21 @@ impl BatteryUiApp {
                         ui.canvas(8, 8).paint(move |p| {
                             p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_color);
                         });
-                        ui.text(name).muted().truncate();
+                        ui.text(name).text_sm().muted().truncate();
                     });
                 }
                 ui.spacer();
             });
 
-            let mut min_pct = u8::MAX;
-            let mut max_pct = u8::MIN;
-            let mut latest_ts = 0u64;
-            let mut latest_pct = 0u8;
-            for series in &series_list {
-                for pt in &series.points {
-                    min_pct = min_pct.min(pt.percent);
-                    max_pct = max_pct.max(pt.percent);
-                    if pt.timestamp_unix >= latest_ts {
-                        latest_ts = pt.timestamp_unix;
-                        latest_pct = pt.percent;
-                    }
-                }
-            }
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.text(format!(
                     "采样 {total_points} 条 | 最低 {min_pct}% | 最高 {max_pct}% | 最新 {latest_pct}%"
                 ))
+                .text_sm()
+                .tabular_nums(true)
                 .muted();
                 ui.spacer();
-                if ui.button("清空历史").small().ghost().clicked() {
+                if ui.button("清空历史").small().clicked() {
                     self.history.clear();
                     if self.mode == RunMode::Tray {
                         self.emit(UiAction::ClearHistory);
@@ -1410,7 +1610,7 @@ impl BatteryUiApp {
         if total_points == 0 && !self.history.is_empty() {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.spacer();
-                if ui.button("清空历史").small().ghost().clicked() {
+                if ui.button("清空历史").small().clicked() {
                     self.history.clear();
                     if self.mode == RunMode::Tray {
                         self.emit(UiAction::ClearHistory);
@@ -1421,37 +1621,42 @@ impl BatteryUiApp {
     }
 
     fn render_about_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.card().w_fill().children(|ui| {
-            ui.row().w_fill().items_center().gap(12).children(|ui| {
+        ui.column()
+            .w_fill()
+            .p(20)
+            .gap(8)
+            .items_center()
+            .bg_surface()
+            .bordered()
+            .rounded_lg()
+            .children(|ui| {
                 if let Some(icon) = load_app_icon() {
-                    ui.image(&icon).size(44, 44).alt("Device Battery");
+                    ui.image(&icon).size(56, 56).alt("Device Battery 图标");
                 }
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.heading("Device Battery");
-                    ui.text(format!("版本 v{}", env!("CARGO_PKG_VERSION"))).muted();
-                    ui.text("轻量级 Windows 无线外设电量托盘监控").muted();
-                });
+                ui.title("Device Battery");
+                ui.text(format!("版本 v{}", env!("CARGO_PKG_VERSION")))
+                    .tabular_nums(true)
+                    .muted();
+                ui.text("轻量级 Windows 无线外设电量托盘监控")
+                    .text_sm()
+                    .muted();
             });
-        });
 
-        ui.card().w_fill().children(|ui| {
-            ui.column().w_fill().gap(8).children(|ui| {
-                ui.heading("项目仓库");
-                ui.text(REPO_URL).mono().truncate();
-                ui.row().w_fill().gap(8).children(|ui| {
-                    if ui.button("打开仓库").small().primary().clicked() {
-                        open_url(REPO_URL);
-                    }
-                    let copy_label = if self.repo_copied_until.is_some() {
-                        "已复制"
-                    } else {
-                        "复制地址"
-                    };
-                    if ui.button(copy_label).small().clicked() {
-                        ui.copy_text(REPO_URL);
-                        self.repo_copied_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
-                    }
-                });
+        mac_section(ui, "项目仓库", |ui| {
+            ui.text(REPO_URL).mono().selectable().truncate();
+            ui.row().w_fill().gap(8).children(|ui| {
+                if ui.button("打开仓库").small().primary().clicked() {
+                    open_url(REPO_URL);
+                }
+                let copy_label = if self.repo_copied_until.is_some() {
+                    "已复制"
+                } else {
+                    "复制地址"
+                };
+                if ui.button(copy_label).small().clicked() {
+                    ui.copy_text(REPO_URL);
+                    self.repo_copied_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
+                }
             });
         });
 
@@ -1461,11 +1666,22 @@ impl BatteryUiApp {
         let hist_path = default_history_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "不可用".to_string());
-        ui.card().w_fill().children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text("本地数据路径").muted();
-                ui.text(format!("配置: {cfg_path}")).muted().truncate();
-                ui.text(format!("历史: {hist_path}")).muted().truncate();
+        mac_section(ui, "本地数据", |ui| {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text("配置")
+                    .text_sm()
+                    .w(36)
+                    .text_align(Align::End)
+                    .muted();
+                ui.text(cfg_path).text_sm().mono().selectable().muted();
+            });
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text("历史")
+                    .text_sm()
+                    .w(36)
+                    .text_align(Align::End)
+                    .muted();
+                ui.text(hist_path).text_sm().mono().selectable().muted();
             });
         });
     }
@@ -1485,13 +1701,18 @@ struct ChartSeries {
     points: Vec<ChartPoint>,
 }
 
-fn device_series_color(kind: DeviceKind) -> Color {
-    match kind {
-        DeviceKind::Mouse => Color::hex(0x0284C7),
-        DeviceKind::Keyboard => Color::hex(0x7C3AED),
-        DeviceKind::Headset => Color::hex(0x0F766E),
-        DeviceKind::Gamepad => Color::hex(0xDB2777),
-        DeviceKind::Other => Color::hex(0x64748B),
+fn device_series_color(kind: DeviceKind, dark: bool) -> Color {
+    match (kind, dark) {
+        (DeviceKind::Mouse, false) => Color::hex(0x0369A1),
+        (DeviceKind::Keyboard, false) => Color::hex(0x6D28D9),
+        (DeviceKind::Headset, false) => Color::hex(0x0F766E),
+        (DeviceKind::Gamepad, false) => Color::hex(0xBE185D),
+        (DeviceKind::Other, false) => Color::hex(0x475569),
+        (DeviceKind::Mouse, true) => Color::hex(0x38BDF8),
+        (DeviceKind::Keyboard, true) => Color::hex(0xA78BFA),
+        (DeviceKind::Headset, true) => Color::hex(0x2DD4BF),
+        (DeviceKind::Gamepad, true) => Color::hex(0xF472B6),
+        (DeviceKind::Other, true) => Color::hex(0xCBD5E1),
     }
 }
 
@@ -1704,7 +1925,8 @@ pub fn run_demo(
             .size(POPUP_WIDTH, POPUP_RING_HEIGHT)
             .resizable(false)
             .centered()
-            .focused(true),
+            .focused(true)
+            .themes(macos_light_theme(), macos_dark_theme()),
     );
     if opaque {
         options = options.decorations(true).transparent(false);
@@ -1737,7 +1959,8 @@ pub fn run_tray_app(
         Options::new("设备电量")
             .app_id("dev.zmj.device-battery")
             .appearance(appearance)
-            .locale(cpui::Locale::zh_cn()),
+            .locale(cpui::Locale::zh_cn())
+            .themes(macos_light_theme(), macos_dark_theme()),
     );
     let app = BatteryUiApp::new_tray(
         initial_readings,
@@ -1961,22 +2184,27 @@ mod tests {
             },
         ];
 
-        let mut target = Offscreen::new_transparent(540.0, 620.0, 1.0).expect("offscreen target");
-        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new_transparent(560.0, 640.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(macos_light_theme());
+        ctx.set_themes(macos_light_theme(), macos_dark_theme());
         let settings = BatteryUiApp::settings_window();
         ctx.set_windows(settings, &[Window::MAIN, settings]);
 
         let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
-        for tab in [
-            SettingsTab::General,
-            SettingsTab::Devices,
-            SettingsTab::History,
-            SettingsTab::About,
-        ] {
-            app.settings_tab = tab;
-            let out = ctx.frame(&mut target, &mut app);
-            assert!(out.drawn, "empty-history tab {tab:?} should draw");
+        for dark in [false, true] {
+            ctx.set_system_dark(dark);
+            for tab in [
+                SettingsTab::General,
+                SettingsTab::Devices,
+                SettingsTab::History,
+                SettingsTab::About,
+            ] {
+                app.settings_tab = tab;
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(out.drawn, "empty-history tab {tab:?} (dark={dark}) should draw");
+            }
         }
+        ctx.set_system_dark(false);
 
         // Now render History tab with multi-device samples (and single-device gradient fill).
         app = app.with_history(samples);
@@ -1989,5 +2217,50 @@ mod tests {
         app.history_range = HistoryRange::Day7;
         let out_single = ctx.frame(&mut target, &mut app);
         assert!(out_single.drawn && out_single.damaged > 0.0);
+    }
+
+    #[test]
+    fn macos_themes_meet_wcag_aa_contrast() {
+        fn rel_lum(c: Color) -> f32 {
+            fn chan(v: f32) -> f32 {
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            0.2126 * chan(c.r) + 0.7152 * chan(c.g) + 0.0722 * chan(c.b)
+        }
+        fn contrast(a: Color, b: Color) -> f32 {
+            let (l1, l2) = if rel_lum(a) >= rel_lum(b) {
+                (rel_lum(a), rel_lum(b))
+            } else {
+                (rel_lum(b), rel_lum(a))
+            };
+            (l1 + 0.05) / (l2 + 0.05)
+        }
+
+        for (name, theme) in [("light", macos_light_theme()), ("dark", macos_dark_theme())] {
+            assert!(contrast(theme.foreground, theme.background) >= 4.5, "{name} fg/bg");
+            assert!(contrast(theme.foreground, theme.surface) >= 4.5, "{name} fg/surface");
+            assert!(contrast(theme.muted_foreground, theme.background) >= 4.5, "{name} muted/bg");
+            assert!(contrast(theme.muted_foreground, theme.surface) >= 4.5, "{name} muted/surface");
+            assert!(contrast(theme.accent_foreground, theme.accent) >= 4.5, "{name} accent_fg/accent");
+            assert!(contrast(theme.danger, theme.surface) >= 4.5, "{name} danger/surface");
+            assert!(contrast(theme.danger_foreground, theme.danger) >= 4.5, "{name} danger_fg/danger");
+            for kind in [
+                DeviceKind::Mouse,
+                DeviceKind::Keyboard,
+                DeviceKind::Headset,
+                DeviceKind::Gamepad,
+                DeviceKind::Other,
+            ] {
+                let series = device_series_color(kind, theme.is_dark());
+                assert!(
+                    contrast(series, theme.surface) >= 4.5,
+                    "{name} chart {kind:?}/surface"
+                );
+            }
+        }
     }
 }
