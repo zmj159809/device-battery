@@ -1,16 +1,26 @@
-//! Per-user launch-at-startup registration under `HKCU\...\Run`.
+//! Per-user launch-at-startup registration.
+//!
+//! Uses native WinRT `StartupTask` when running inside an MSIX package, and falls back
+//! to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for unpackaged builds.
 
 use crate::{WinShellError, to_wide};
 use std::path::Path;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, NO_ERROR, WIN32_ERROR};
+use windows::ApplicationModel::{StartupTask, StartupTaskState};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, NO_ERROR, WIN32_ERROR,
+};
+use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows_core::PCWSTR;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows_core::{HSTRING, PCWSTR};
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const STARTUP_VALUE_NAME: &str = "DeviceBattery";
+/// Must match `<desktop:StartupTask TaskId="...">` in `packaging/msix/AppxManifest.xml`.
+pub const STARTUP_TASK_ID: &str = "DeviceBatteryStartup";
 
 struct RegKeyGuard(HKEY);
 
@@ -22,13 +32,92 @@ impl Drop for RegKeyGuard {
     }
 }
 
+/// Returns `true` when the current process runs with an MSIX package identity.
+pub fn is_packaged_msix() -> bool {
+    let mut len: u32 = 0;
+    let status = unsafe { GetCurrentPackageFullName(&mut len, None) };
+    status == ERROR_INSUFFICIENT_BUFFER || status == NO_ERROR
+}
+
+fn with_winrt_mta<T, F>(f: F) -> Result<T, WinShellError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, WinShellError> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        let res = f();
+        if initialized {
+            unsafe {
+                RoUninitialize();
+            }
+        }
+        res
+    })
+    .join()
+    .map_err(|_| WinShellError::Registry("MSIX StartupTask worker thread panicked".into()))?
+}
+
+fn is_msix_startup_enabled() -> Result<bool, WinShellError> {
+    with_winrt_mta(|| {
+        let task_id = HSTRING::from(STARTUP_TASK_ID);
+        let task = StartupTask::GetAsync(&task_id)
+            .and_then(|op| op.join())
+            .map_err(|err| WinShellError::Registry(format!("StartupTask::GetAsync failed: {err}")))?;
+        let state = task
+            .State()
+            .map_err(|err| WinShellError::Registry(format!("StartupTask::State failed: {err}")))?;
+        Ok(matches!(
+            state,
+            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
+        ))
+    })
+}
+
+fn set_msix_startup_enabled(enabled: bool) -> Result<(), WinShellError> {
+    with_winrt_mta(move || {
+        let task_id = HSTRING::from(STARTUP_TASK_ID);
+        let task = StartupTask::GetAsync(&task_id)
+            .and_then(|op| op.join())
+            .map_err(|err| WinShellError::Registry(format!("StartupTask::GetAsync failed: {err}")))?;
+        if enabled {
+            let state = task
+                .RequestEnableAsync()
+                .and_then(|op| op.join())
+                .map_err(|err| {
+                    WinShellError::Registry(format!("StartupTask::RequestEnableAsync failed: {err}"))
+                })?;
+            match state {
+                StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => Ok(()),
+                StartupTaskState::DisabledByUser => Err(WinShellError::Registry(
+                    "已在 Windows 设置 → 应用 → 启动 中禁用，请在系统设置中重新开启".into(),
+                )),
+                StartupTaskState::DisabledByPolicy => Err(WinShellError::Registry(
+                    "开机自启已被系统策略禁用".into(),
+                )),
+                _ => Err(WinShellError::Registry(format!(
+                    "未能开启 MSIX 开机自启（状态码 {}）",
+                    state.0
+                ))),
+            }
+        } else {
+            task.Disable()
+                .map_err(|err| WinShellError::Registry(format!("StartupTask::Disable failed: {err}")))
+        }
+    })
+}
+
 /// Formats the quoted command line written to the `Run` registry key.
 pub fn format_startup_command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
 }
 
-/// Returns `true` when the `DeviceBattery` startup entry exists and is non-empty.
+/// Returns `true` when launch-at-startup is currently enabled.
 pub fn is_launch_at_startup_enabled() -> bool {
+    if is_packaged_msix() {
+        return is_msix_startup_enabled().unwrap_or(false);
+    }
+
     let subkey = to_wide(RUN_KEY_PATH);
     let mut hkey = HKEY::default();
     let status = unsafe {
@@ -87,6 +176,10 @@ pub fn is_launch_at_startup_enabled() -> bool {
 
 /// Enables or disables launching the current executable at Windows sign-in.
 pub fn set_launch_at_startup(enabled: bool) -> Result<(), WinShellError> {
+    if is_packaged_msix() {
+        return set_msix_startup_enabled(enabled);
+    }
+
     let subkey = to_wide(RUN_KEY_PATH);
     let mut hkey = HKEY::default();
     let status = unsafe {
@@ -150,5 +243,11 @@ mod tests {
             format_startup_command(path),
             r#""C:\Program Files\Device Battery\device-battery.exe""#
         );
+    }
+
+    #[test]
+    fn unpackaged_test_runner_reports_non_msix_and_valid_task_id() {
+        assert!(!super::is_packaged_msix());
+        assert_eq!(super::STARTUP_TASK_ID, "DeviceBatteryStartup");
     }
 }
