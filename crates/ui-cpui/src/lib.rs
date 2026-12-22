@@ -736,7 +736,12 @@ impl BatteryUiApp {
         let device_list = self.collect_settings_device_ids();
 
         ui.column().fill().p(18).gap(12).children(|ui| {
-            ui.title("设置");
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.title("设置");
+                ui.spacer();
+                ui.text(format!("Device Battery v{}", env!("CARGO_PKG_VERSION")))
+                    .muted();
+            });
 
             ui.scroll()
                 .w_fill()
