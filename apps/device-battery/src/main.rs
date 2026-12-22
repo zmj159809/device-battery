@@ -639,15 +639,21 @@ fn run_tray(opaque: bool, start_visible: bool) {
 
 fn print_help() {
     println!(
-        "device-battery v{}\n\
-         Usage:\n\
-         \tdevice-battery [--tray] [--opaque] [--start-visible]   Run tray app (default)\n\
-         \tdevice-battery --probe [--all|--json]                  Zero-write hardware probe\n\
-         \tdevice-battery --poll [--json]                         One-shot live battery poll\n\
-         \tdevice-battery --watch [--interval SECS] [--max-polls N]\n\
-         \tdevice-battery --diagnose [--out PATH]                 Export redacted diagnostic JSON\n\
-         \tdevice-battery --ui-demo [--opaque]                    Open preview popup window\n\
-         \tdevice-battery --version                               Print version",
+        "device-battery v{} — 无线外设电量托盘监控\n\
+         用法：\n\
+         \tdevice-battery [--tray] [--opaque] [--start-visible]   启动系统托盘常驻模式（默认）\n\
+         \tdevice-battery --probe [--all|--json]                  零写入硬件拓扑探测\n\
+         \tdevice-battery --poll [--json]                         单次实时电量轮询\n\
+         \tdevice-battery --watch [--interval 秒] [--max-polls 次] 持续监听电量变化\n\
+         \tdevice-battery --diagnose [--out 路径]                 导出脱敏诊断报告（JSON）\n\
+         \tdevice-battery --ui-demo [--opaque]                    打开 UI 演示弹窗\n\
+         \tdevice-battery --version, -V                           显示版本号\n\
+         \tdevice-battery --help, -h                              显示帮助信息\n\n\
+         常用选项：\n\
+         \t--opaque          使用标准不透明窗口边框\n\
+         \t--start-visible   启动托盘模式时立即显示面板\n\
+         \t--all             探测时显示全部 HID 接口\n\
+         \t--json            以 JSON 格式输出结果",
         env!("CARGO_PKG_VERSION")
     );
 }

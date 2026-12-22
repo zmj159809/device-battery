@@ -25,13 +25,14 @@
 ## 命令行参数
 
 ```text
-device-battery [--tray] [--opaque] [--start-visible]   默认启动托盘常驻模式
+device-battery [--tray] [--opaque] [--start-visible]   启动系统托盘常驻模式（默认）
 device-battery --probe [--all|--json]                  零写入硬件拓扑探测
 device-battery --poll [--json]                         单次实时电量轮询
-device-battery --watch [--interval SECS] [--max-polls N]
-device-battery --diagnose [--out PATH]                 导出脱敏诊断 JSON
-device-battery --ui-demo [--opaque]                    打开演示弹窗窗口
-device-battery --version                               查看版本号
+device-battery --watch [--interval 秒] [--max-polls 次] 持续监听电量变化
+device-battery --diagnose [--out 路径]                 导出脱敏诊断报告（JSON）
+device-battery --ui-demo [--opaque]                    打开 UI 演示弹窗
+device-battery --version, -V                           显示版本号
+device-battery --help, -h                              显示帮助信息
 ```
 
 ## 安装与分发（三种打包格式）
