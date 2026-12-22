@@ -5,14 +5,18 @@ use core_model::{
     TrayCommand, TrayIconStyle, apply_device_overrides,
 };
 use cpui::{
-    App, AppControl, Appearance, Color, IconName, Key, LineCap, Monitor, Options, Path, Rect,
-    Scrollbar, StrokeStyle, Ui, Window,
+    App, AppControl, Appearance, Bitmap, Color, IconName, Key, LineCap, Monitor, Options, Path,
+    Rect, Scrollbar, StrokeStyle, Ui, Window,
 };
 pub use cpui::Waker;
 use std::collections::BTreeSet;
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+
+const APP_ICO_BYTES: &[u8] = include_bytes!("../../../assets/app.ico");
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 const POPUP_WIDTH: f32 = 384.0;
 const POPUP_RING_HEIGHT: f32 = 296.0;
@@ -102,6 +106,59 @@ pub struct BatteryUiApp {
     config_save_at: Option<Instant>,
     opaque_window: bool,
     quitting: bool,
+}
+
+fn load_app_icon() -> Option<Bitmap> {
+    static ICON: OnceLock<Option<Bitmap>> = OnceLock::new();
+    ICON.get_or_init(|| extract_ico_png(APP_ICO_BYTES).and_then(|png| Bitmap::from_png(png).ok()))
+        .clone()
+}
+
+fn extract_ico_png(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let ico_type = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    if reserved != 0 || ico_type != 1 || count == 0 || bytes.len() < 6 + count * 16 {
+        return None;
+    }
+
+    let mut best_preferred: Option<(u32, &[u8])> = None;
+    let mut first_png: Option<&[u8]> = None;
+
+    for i in 0..count {
+        let entry = &bytes[6 + i * 16..6 + (i + 1) * 16];
+        let width = if entry[0] == 0 { 256 } else { entry[0] as u32 };
+        let height = if entry[1] == 0 { 256 } else { entry[1] as u32 };
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let end = offset.checked_add(size)?;
+        let Some(blob) = bytes.get(offset..end) else {
+            continue;
+        };
+        if !blob.starts_with(PNG_SIGNATURE) {
+            continue;
+        }
+        if first_png.is_none() {
+            first_png = Some(blob);
+        }
+        let dim = width.max(height);
+        if dim <= 64 && best_preferred.is_none_or(|(best_dim, _)| dim > best_dim) {
+            best_preferred = Some((dim, blob));
+        }
+    }
+
+    best_preferred.map(|(_, blob)| blob).or(first_png)
+}
+
+fn with_app_icon(options: Options) -> Options {
+    if let Some(icon) = load_app_icon() {
+        options.icon(icon)
+    } else {
+        options
+    }
 }
 
 impl BatteryUiApp {
@@ -215,10 +272,12 @@ impl BatteryUiApp {
 
     fn popup_options(&self) -> Options {
         let h = self.desired_popup_height();
-        let mut opts = Options::new("设备电量")
-            .size(POPUP_WIDTH, h)
-            .resizable(false)
-            .focused(true);
+        let mut opts = with_app_icon(
+            Options::new("设备电量")
+                .size(POPUP_WIDTH, h)
+                .resizable(false)
+                .focused(true),
+        );
         if self.mode == RunMode::Tray {
             opts = opts.skip_taskbar(true);
         }
@@ -235,12 +294,14 @@ impl BatteryUiApp {
     }
 
     fn settings_options() -> Options {
-        Options::new("设备电量 - 设置")
-            .size(480, 560)
-            .min_size(420, 420)
-            .resizable(false)
-            .centered()
-            .focused(true)
+        with_app_icon(
+            Options::new("设备电量 - 设置")
+                .size(480, 560)
+                .min_size(420, 420)
+                .resizable(false)
+                .centered()
+                .focused(true),
+        )
     }
 
     fn desired_popup_height(&self) -> f32 {
@@ -1028,11 +1089,13 @@ pub fn run_demo(
     config: AppConfig,
     opaque: bool,
 ) -> Result<(), cpui::Error> {
-    let mut options = Options::new("设备电量")
-        .size(POPUP_WIDTH, POPUP_RING_HEIGHT)
-        .resizable(false)
-        .centered()
-        .focused(true);
+    let mut options = with_app_icon(
+        Options::new("设备电量")
+            .size(POPUP_WIDTH, POPUP_RING_HEIGHT)
+            .resizable(false)
+            .centered()
+            .focused(true),
+    );
     if opaque {
         options = options.decorations(true).transparent(false);
     } else {
@@ -1055,10 +1118,12 @@ pub fn run_tray_app(
     start_visible: bool,
 ) -> Result<(), cpui::Error> {
     let appearance = BatteryUiApp::to_appearance(config.theme);
-    let options = Options::new("设备电量")
-        .app_id("dev.zmj.device-battery")
-        .appearance(appearance)
-        .locale(cpui::Locale::zh_cn());
+    let options = with_app_icon(
+        Options::new("设备电量")
+            .app_id("dev.zmj.device-battery")
+            .appearance(appearance)
+            .locale(cpui::Locale::zh_cn()),
+    );
     let app = BatteryUiApp::new_tray(
         initial_readings,
         config,
@@ -1219,5 +1284,12 @@ mod tests {
         let mut app = BatteryUiApp::new(vec![], AppConfig::default());
         let out = ctx.frame(&mut target, &mut app);
         assert!(out.drawn);
+    }
+
+    #[test]
+    fn loads_embedded_app_icon_from_ico_png_frame() {
+        let icon = load_app_icon().expect("embedded app.ico should contain a valid PNG frame");
+        assert_eq!(icon.size(), (64, 64));
+        assert!(icon.rgba().chunks_exact(4).any(|px| px[3] > 0));
     }
 }
