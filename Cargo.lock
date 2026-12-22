@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "core-model"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -671,7 +671,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "device-battery"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "core-model",
  "devices",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "devices"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "core-model",
  "hid-core",
@@ -1004,7 +1004,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hid-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "core-model",
  "serde",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "ui-cpui"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "core-model",
  "cpui",
@@ -2686,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "win-shell"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "core-model",
  "thiserror 2.0.21",

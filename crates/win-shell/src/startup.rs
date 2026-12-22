@@ -10,11 +10,11 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, NO_ERROR, WIN32_ERROR,
 };
 use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows_core::{HSTRING, PCWSTR};
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -39,20 +39,24 @@ pub fn is_packaged_msix() -> bool {
     status == ERROR_INSUFFICIENT_BUFFER || status == NO_ERROR
 }
 
+fn ensure_process_mta() {
+    static MTA_INIT: std::sync::Once = std::sync::Once::new();
+    MTA_INIT.call_once(|| {
+        // Keep the process MTA alive for the lifetime of the process so WinRT
+        // `FactoryCache<StartupTask, IStartupTaskStatics>` pointers cached by
+        // `windows-core` are never invalidated by apartment teardown (`RoUninitialize`).
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+}
+
 fn with_winrt_mta<T, F>(f: F) -> Result<T, WinShellError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, WinShellError> + Send + 'static,
 {
     std::thread::spawn(move || {
-        let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        let res = f();
-        if initialized {
-            unsafe {
-                RoUninitialize();
-            }
-        }
-        res
+        ensure_process_mta();
+        f()
     })
     .join()
     .map_err(|_| WinShellError::Registry("MSIX StartupTask worker thread panicked".into()))?
@@ -249,5 +253,12 @@ mod tests {
     fn unpackaged_test_runner_reports_non_msix_and_valid_task_id() {
         assert!(!super::is_packaged_msix());
         assert_eq!(super::STARTUP_TASK_ID, "DeviceBatteryStartup");
+    }
+
+    #[test]
+    fn repeated_startup_task_calls_do_not_crash() {
+        for _ in 0..3 {
+            let _ = super::is_msix_startup_enabled();
+        }
     }
 }
