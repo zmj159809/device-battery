@@ -1,19 +1,21 @@
 //! Thin facade isolating DEEIX-AI/cpui UI surfaces (main battery popup + lean settings window).
 
 use core_model::{
-    AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind, PopupLayout, ThemeMode,
-    TrayCommand, TrayIconStyle, apply_device_overrides,
+    AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind, HistorySample,
+    MAX_HISTORY_SAMPLES, PopupLayout, REPO_URL, ThemeMode, TrayCommand, TrayIconStyle,
+    apply_device_overrides, default_config_path, default_history_path,
 };
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, IconName, Key, LineCap, Monitor, Options, Path,
-    Rect, Scrollbar, StrokeStyle, Ui, Window,
+    App, AppControl, Appearance, Bitmap, Color, ColorStop, FillRule, Font, GradientShape,
+    IconName, Key, LineCap, LineJoin, Monitor, Options, Path, Rect, Scrollbar, Sizing,
+    StrokeStyle, Ui, Window,
 };
 pub use cpui::Waker;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const APP_ICO_BYTES: &[u8] = include_bytes!("../../../assets/app.ico");
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -48,6 +50,16 @@ const POLL_INTERVAL_OPTIONS: [(u64, &str); 4] = [
     (300, "5 分钟"),
 ];
 
+const HISTORY_INTERVAL_OPTIONS: [(u64, &str); 7] = [
+    (30, "30 秒"),
+    (60, "1 分钟（默认）"),
+    (120, "2 分钟"),
+    (300, "5 分钟"),
+    (600, "10 分钟"),
+    (900, "15 分钟"),
+    (1800, "30 分钟"),
+];
+
 const CHARGE_GUARD_OPTIONS: [(u8, &str); 4] = [
     (0, "关闭"),
     (80, "80%"),
@@ -55,10 +67,50 @@ const CHARGE_GUARD_OPTIONS: [(u8, &str); 4] = [
     (90, "90%"),
 ];
 
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    General,
+    Devices,
+    History,
+    About,
+}
+
+const SETTINGS_TABS: [(SettingsTab, &str); 4] = [
+    (SettingsTab::General, "通用"),
+    (SettingsTab::Devices, "设备"),
+    (SettingsTab::History, "历史"),
+    (SettingsTab::About, "关于"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum HistoryRange {
+    #[default]
+    Hour1,
+    Hour6,
+    Hour24,
+    Day7,
+}
+
+impl HistoryRange {
+    fn secs(self) -> u64 {
+        match self {
+            Self::Hour1 => 3_600,
+            Self::Hour6 => 21_600,
+            Self::Hour24 => 86_400,
+            Self::Day7 => 604_800,
+        }
+    }
+}
+
 /// Inbound events delivered from background polling and the native tray host.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     Readings(Vec<BatteryReading>),
+    HistoryAppended(Vec<HistorySample>),
+    HistoryCleared,
     Tray(TrayCommand),
 }
 
@@ -67,6 +119,7 @@ pub enum UiEvent {
 pub enum UiAction {
     RefreshNow,
     SaveConfig(AppConfig),
+    ClearHistory,
     Quit,
 }
 
@@ -86,6 +139,11 @@ pub struct BatteryUiApp {
     /// Filtered, aliased, and sorted readings rendered in the popup.
     pub readings: Vec<BatteryReading>,
     pub config: AppConfig,
+    history: Vec<HistorySample>,
+    settings_tab: SettingsTab,
+    history_range: HistoryRange,
+    history_device_filter: Option<String>,
+    repo_copied_until: Option<Instant>,
     mode: RunMode,
     start_visible: bool,
     startup_opened: bool,
@@ -170,6 +228,11 @@ impl BatteryUiApp {
             raw_readings: readings,
             readings: visible,
             config,
+            history: Vec::new(),
+            settings_tab: SettingsTab::default(),
+            history_range: HistoryRange::default(),
+            history_device_filter: None,
+            repo_copied_until: None,
             mode: RunMode::Demo,
             start_visible: true,
             startup_opened: true,
@@ -191,6 +254,16 @@ impl BatteryUiApp {
         }
     }
 
+    pub fn with_history(mut self, mut samples: Vec<HistorySample>) -> Self {
+        samples.sort_by_key(|s| s.timestamp_unix);
+        if samples.len() > MAX_HISTORY_SAMPLES {
+            let overflow = samples.len() - MAX_HISTORY_SAMPLES;
+            samples.drain(..overflow);
+        }
+        self.history = samples;
+        self
+    }
+
     pub fn new_live(readings: Vec<BatteryReading>, config: AppConfig, opaque: bool) -> Self {
         let mut app = Self::new(readings, config);
         app.opaque_window = opaque;
@@ -201,8 +274,10 @@ impl BatteryUiApp {
         app
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_tray(
         initial_readings: Vec<BatteryReading>,
+        initial_history: Vec<HistorySample>,
         config: AppConfig,
         events: Receiver<UiEvent>,
         on_action: impl Fn(UiAction) + 'static,
@@ -210,7 +285,7 @@ impl BatteryUiApp {
         opaque: bool,
         start_visible: bool,
     ) -> Self {
-        let mut app = Self::new(initial_readings, config);
+        let mut app = Self::new(initial_readings, config).with_history(initial_history);
         app.mode = RunMode::Tray;
         app.start_visible = start_visible;
         app.startup_opened = false;
@@ -296,8 +371,8 @@ impl BatteryUiApp {
     fn settings_options() -> Options {
         with_app_icon(
             Options::new("设备电量 - 设置")
-                .size(480, 560)
-                .min_size(420, 420)
+                .size(540, 620)
+                .min_size(480, 480)
                 .resizable(false)
                 .centered()
                 .focused(true),
@@ -406,6 +481,26 @@ impl BatteryUiApp {
             match evt {
                 UiEvent::Readings(readings) => {
                     self.apply_readings(readings);
+                }
+                UiEvent::HistoryAppended(samples) => {
+                    if !samples.is_empty() {
+                        let out_of_order = self
+                            .history
+                            .last()
+                            .is_some_and(|prev| samples[0].timestamp_unix < prev.timestamp_unix)
+                            || samples.windows(2).any(|w| w[1].timestamp_unix < w[0].timestamp_unix);
+                        self.history.extend(samples);
+                        if out_of_order {
+                            self.history.sort_by_key(|s| s.timestamp_unix);
+                        }
+                        if self.history.len() > MAX_HISTORY_SAMPLES {
+                            let overflow = self.history.len() - MAX_HISTORY_SAMPLES;
+                            self.history.drain(..overflow);
+                        }
+                    }
+                }
+                UiEvent::HistoryCleared => {
+                    self.history.clear();
                 }
                 UiEvent::Tray(cmd) => match cmd {
                     TrayCommand::TogglePopup { anchor_x, anchor_y } => {
@@ -782,6 +877,42 @@ impl BatteryUiApp {
         list
     }
 
+    fn resolved_device_name(&self, device_id: &str, fallback: &str) -> String {
+        if let Some(alias) = self
+            .config
+            .devices
+            .get(device_id)
+            .and_then(|ov| ov.alias.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return alias.to_string();
+        }
+        fallback.to_string()
+    }
+
+    fn collect_history_device_options(&self) -> Vec<(Option<String>, String)> {
+        let mut seen = BTreeSet::new();
+        let mut opts = vec![(None, "全部设备".to_string())];
+        for r in &self.raw_readings {
+            if seen.insert(r.device_id.clone()) {
+                opts.push((
+                    Some(r.device_id.clone()),
+                    self.resolved_device_name(&r.device_id, &r.display_name),
+                ));
+            }
+        }
+        for s in &self.history {
+            if seen.insert(s.device_id.clone()) {
+                opts.push((
+                    Some(s.device_id.clone()),
+                    self.resolved_device_name(&s.device_id, &s.display_name),
+                ));
+            }
+        }
+        opts
+    }
+
     fn render_settings(&mut self, ui: &mut Ui<'_>) {
         if let Some(deadline) = self.config_save_at {
             let now = Instant::now();
@@ -789,6 +920,15 @@ impl BatteryUiApp {
                 self.flush_config();
             } else {
                 ui.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
+
+        if let Some(until) = self.repo_copied_until {
+            let now = Instant::now();
+            if now >= until {
+                self.repo_copied_until = None;
+            } else {
+                ui.request_repaint_after(until.saturating_duration_since(now));
             }
         }
 
@@ -804,153 +944,36 @@ impl BatteryUiApp {
                     .muted();
             });
 
+            ui.tabs(&mut self.settings_tab, &SETTINGS_TABS).line();
+
             ui.scroll()
                 .w_fill()
                 .fill()
                 .scrollbar(Scrollbar::Auto)
                 .children(|ui| {
-                    ui.column().w_fill().gap(14).children(|ui| {
-                        ui.form().children(|ui| {
-                            ui.field("外观主题").children(|ui| {
-                                if ui
-                                    .select(&mut self.config.theme, &APPEARANCE_OPTIONS)
-                                    .changed()
-                                {
-                                    ui.set_appearance(Self::to_appearance(self.config.theme));
-                                    self.last_applied_theme = Some(self.config.theme);
-                                    save_immediate = true;
-                                }
-                            });
-                            ui.field("主面板布局").children(|ui| {
-                                if ui
-                                    .select(&mut self.config.layout, &LAYOUT_OPTIONS)
-                                    .changed()
-                                {
-                                    save_immediate = true;
-                                }
-                            });
-                            ui.field("托盘图标样式").children(|ui| {
-                                if ui
-                                    .select(&mut self.config.tray_style, &TRAY_STYLE_OPTIONS)
-                                    .changed()
-                                {
-                                    save_immediate = true;
-                                }
-                            });
-                            ui.field("轮询间隔").children(|ui| {
-                                if ui
-                                    .select(&mut self.config.poll_interval_secs, &POLL_INTERVAL_OPTIONS)
-                                    .changed()
-                                {
-                                    save_immediate = true;
-                                }
-                            });
-                            ui.field("低电提醒阈值 (%)").children(|ui| {
-                                let mut val = u32::from(self.config.low_battery_threshold);
-                                if ui.slider(&mut val, 5..=40).changed() {
-                                    self.config.low_battery_threshold = val as u8;
-                                    save_debounced = true;
-                                }
-                            });
-                            ui.field("充电上限提醒").children(|ui| {
-                                if ui
-                                    .select(
-                                        &mut self.config.charge_guard_percent,
-                                        &CHARGE_GUARD_OPTIONS,
-                                    )
-                                    .changed()
-                                {
-                                    save_immediate = true;
-                                }
-                            });
-                            if ui
-                                .switch(&mut self.config.split_tray_icons, "鼠标/键盘独立托盘图标")
-                                .changed()
-                            {
-                                save_immediate = true;
-                            }
-                            if ui
-                                .switch(&mut self.config.launch_at_startup, "开机自动启动")
-                                .changed()
-                            {
-                                save_immediate = true;
-                            }
-                        });
-
-                        ui.heading("设备显示与别名");
-                        if device_list.is_empty() {
-                            ui.text("暂未发现可配置的无线外设").muted();
-                        } else {
-                            for (device_id, original_name) in device_list {
-                                ui.key(&device_id, |ui| {
-                                    let entry = self
-                                        .config
-                                        .devices
-                                        .entry(device_id.clone())
-                                        .or_default();
-                                    let mut alias_buf = entry.alias.clone().unwrap_or_default();
-                                    let mut visible = !entry.hidden;
-                                    let mut order = entry.sort_order.unwrap_or(0);
-
-                                    ui.card().w_fill().children(|ui| {
-                                        ui.column().w_fill().gap(6).children(|ui| {
-                                            ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                                ui.text(&original_name).muted().truncate();
-                                                ui.spacer();
-                                                if ui.switch(&mut visible, "显示").changed() {
-                                                    entry.hidden = !visible;
-                                                    save_immediate = true;
-                                                }
-                                            });
-                                            ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                                if ui
-                                                    .text_input(&mut alias_buf)
-                                                    .placeholder(&original_name)
-                                                    .changed()
-                                                {
-                                                    let trimmed = alias_buf.trim();
-                                                    entry.alias = if trimmed.is_empty() {
-                                                        None
-                                                    } else {
-                                                        Some(trimmed.to_string())
-                                                    };
-                                                    save_debounced = true;
-                                                }
-                                                if ui
-                                                    .button("↑")
-                                                    .small()
-                                                    .ghost()
-                                                    .tooltip("排序靠前")
-                                                    .clicked()
-                                                {
-                                                    order = order.saturating_sub(1);
-                                                    entry.sort_order = Some(order);
-                                                    save_immediate = true;
-                                                }
-                                                if ui
-                                                    .button("↓")
-                                                    .small()
-                                                    .ghost()
-                                                    .tooltip("排序靠后")
-                                                    .clicked()
-                                                {
-                                                    order = order.saturating_add(1);
-                                                    entry.sort_order = Some(order);
-                                                    save_immediate = true;
-                                                }
-                                            });
-                                        });
-                                    });
-                                });
-                            }
+                    ui.column().w_fill().gap(14).children(|ui| match self.settings_tab {
+                        SettingsTab::General => {
+                            self.render_general_tab(ui, &mut save_immediate, &mut save_debounced);
+                        }
+                        SettingsTab::Devices => {
+                            self.render_devices_tab(
+                                ui,
+                                device_list,
+                                &mut save_immediate,
+                                &mut save_debounced,
+                            );
+                        }
+                        SettingsTab::History => {
+                            self.render_history_tab(ui, &mut save_immediate);
+                        }
+                        SettingsTab::About => {
+                            self.render_about_tab(ui);
                         }
                     });
                 });
 
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if self.mode == RunMode::Tray
-                    && ui.button("退出程序").ghost().clicked()
-                {
+                if self.mode == RunMode::Tray && ui.button("退出程序").ghost().clicked() {
                     self.quitting = true;
                     self.flush_config();
                     self.emit(UiAction::Quit);
@@ -980,6 +1003,592 @@ impl BatteryUiApp {
         } else if save_debounced {
             self.mark_config_dirty(false);
         }
+    }
+
+    fn render_general_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        save_immediate: &mut bool,
+        save_debounced: &mut bool,
+    ) {
+        ui.form().children(|ui| {
+            ui.field("外观主题").children(|ui| {
+                if ui
+                    .select(&mut self.config.theme, &APPEARANCE_OPTIONS)
+                    .changed()
+                {
+                    ui.set_appearance(Self::to_appearance(self.config.theme));
+                    self.last_applied_theme = Some(self.config.theme);
+                    *save_immediate = true;
+                }
+            });
+            ui.field("主面板布局").children(|ui| {
+                if ui
+                    .select(&mut self.config.layout, &LAYOUT_OPTIONS)
+                    .changed()
+                {
+                    *save_immediate = true;
+                }
+            });
+            ui.field("托盘图标样式").children(|ui| {
+                if ui
+                    .select(&mut self.config.tray_style, &TRAY_STYLE_OPTIONS)
+                    .changed()
+                {
+                    *save_immediate = true;
+                }
+            });
+            ui.field("轮询间隔").children(|ui| {
+                if ui
+                    .select(&mut self.config.poll_interval_secs, &POLL_INTERVAL_OPTIONS)
+                    .changed()
+                {
+                    *save_immediate = true;
+                }
+            });
+            ui.field("低电提醒阈值 (%)").children(|ui| {
+                let mut val = u32::from(self.config.low_battery_threshold);
+                if ui.slider(&mut val, 5..=40).changed() {
+                    self.config.low_battery_threshold = val as u8;
+                    *save_debounced = true;
+                }
+            });
+            ui.field("充电上限提醒").children(|ui| {
+                if ui
+                    .select(&mut self.config.charge_guard_percent, &CHARGE_GUARD_OPTIONS)
+                    .changed()
+                {
+                    *save_immediate = true;
+                }
+            });
+            if ui
+                .switch(&mut self.config.split_tray_icons, "鼠标/键盘独立托盘图标")
+                .changed()
+            {
+                *save_immediate = true;
+            }
+            if ui
+                .switch(&mut self.config.launch_at_startup, "开机自动启动")
+                .changed()
+            {
+                *save_immediate = true;
+            }
+        });
+    }
+
+    fn render_devices_tab(
+        &mut self,
+        ui: &mut Ui<'_>,
+        device_list: Vec<(String, String)>,
+        save_immediate: &mut bool,
+        save_debounced: &mut bool,
+    ) {
+        if device_list.is_empty() {
+            ui.card().w_fill().children(|ui| {
+                ui.text("暂未发现可配置的无线外设").muted();
+            });
+            return;
+        }
+        for (device_id, original_name) in device_list {
+            ui.key(&device_id, |ui| {
+                let entry = self
+                    .config
+                    .devices
+                    .entry(device_id.clone())
+                    .or_default();
+                let mut alias_buf = entry.alias.clone().unwrap_or_default();
+                let mut visible = !entry.hidden;
+                let mut order = entry.sort_order.unwrap_or(0);
+
+                ui.card().w_fill().children(|ui| {
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            ui.text(&original_name).muted().truncate();
+                            ui.spacer();
+                            if ui.switch(&mut visible, "显示").changed() {
+                                entry.hidden = !visible;
+                                *save_immediate = true;
+                            }
+                        });
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            if ui
+                                .text_input(&mut alias_buf)
+                                .placeholder(&original_name)
+                                .changed()
+                            {
+                                let trimmed = alias_buf.trim();
+                                entry.alias = if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_string())
+                                };
+                                *save_debounced = true;
+                            }
+                            if ui
+                                .button("↑")
+                                .small()
+                                .ghost()
+                                .tooltip("排序靠前")
+                                .clicked()
+                            {
+                                order = order.saturating_sub(1);
+                                entry.sort_order = Some(order);
+                                *save_immediate = true;
+                            }
+                            if ui
+                                .button("↓")
+                                .small()
+                                .ghost()
+                                .tooltip("排序靠后")
+                                .clicked()
+                            {
+                                order = order.saturating_add(1);
+                                entry.sort_order = Some(order);
+                                *save_immediate = true;
+                            }
+                        });
+                    });
+                });
+            });
+        }
+    }
+
+    fn render_history_tab(&mut self, ui: &mut Ui<'_>, save_immediate: &mut bool) {
+        ui.form().children(|ui| {
+            ui.field("记录打点间隔").children(|ui| {
+                if ui
+                    .select(&mut self.config.history_interval_secs, &HISTORY_INTERVAL_OPTIONS)
+                    .changed()
+                {
+                    *save_immediate = true;
+                }
+            });
+        });
+
+        if self.config.history_interval_secs < self.config.poll_interval_secs {
+            ui.text(format!(
+                "提示：当前硬件轮询间隔为 {} 秒，实际打点频率不会高于轮询间隔",
+                self.config.poll_interval_secs
+            ))
+            .muted();
+        }
+
+        let device_options = self.collect_history_device_options();
+        if self.history_device_filter.is_some()
+            && !device_options
+                .iter()
+                .any(|(val, _)| val == &self.history_device_filter)
+        {
+            self.history_device_filter = None;
+        }
+
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.segmented(&mut self.history_range).small().children(|g| {
+                g.item(HistoryRange::Hour1, "1小时");
+                g.item(HistoryRange::Hour6, "6小时");
+                g.item(HistoryRange::Hour24, "24小时");
+                g.item(HistoryRange::Day7, "7天");
+            });
+            ui.spacer();
+            ui.select(&mut self.history_device_filter, &device_options)
+                .small()
+                .w(150);
+        });
+
+        let window_end = current_unix_secs();
+        let window_start = window_end.saturating_sub(self.history_range.secs());
+        let span = (window_end.saturating_sub(window_start)).max(1) as f32;
+        let show_date = self.history_range == HistoryRange::Day7;
+        let tz_offset = local_tz_offset_secs();
+
+        let mut grouped: BTreeMap<String, ChartSeries> = BTreeMap::new();
+        for s in &self.history {
+            if s.timestamp_unix < window_start {
+                continue;
+            }
+            if let Some(filter_id) = &self.history_device_filter
+                && &s.device_id != filter_id
+            {
+                continue;
+            }
+            let entry = grouped.entry(s.device_id.clone()).or_insert_with(|| ChartSeries {
+                name: self.resolved_device_name(&s.device_id, &s.display_name),
+                color: device_series_color(s.kind),
+                points: Vec::new(),
+            });
+            entry.points.push(ChartPoint {
+                timestamp_unix: s.timestamp_unix,
+                percent: s.percent.min(100),
+                charging: matches!(s.charge_state, ChargeState::Charging),
+            });
+        }
+        let series_list: Vec<ChartSeries> = grouped.into_values().collect();
+        let total_points: usize = series_list.iter().map(|s| s.points.len()).sum();
+
+        if total_points == 0 {
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().p(24).items_center().children(|ui| {
+                    ui.text("暂无该时间范围的历史电量数据，将按打点间隔自动记录")
+                        .muted();
+                });
+            });
+        } else {
+            let chart_series = series_list.clone();
+            ui.card().w_fill().children(|ui| {
+                ui.canvas(Sizing::FILL, 210).paint(move |p| {
+                    let (w, h) = p.size();
+                    if w < 60.0 || h < 50.0 {
+                        return;
+                    }
+                    let pad_left = 38.0;
+                    let pad_right = 12.0;
+                    let pad_top = 12.0;
+                    let pad_bottom = 24.0;
+                    let px = pad_left;
+                    let py = pad_top;
+                    let pw = (w - pad_left - pad_right).max(1.0);
+                    let ph = (h - pad_top - pad_bottom).max(1.0);
+
+                    let theme = p.theme();
+                    let grid_color = theme.border.alpha(0.65);
+                    let axis_color = theme.border_strong;
+                    let label_color = theme.muted_foreground;
+                    let label_font = Font::mono(10.0);
+
+                    for pct in [0u8, 25, 50, 75, 100] {
+                        let y = py + ph * (1.0 - f32::from(pct) / 100.0);
+                        let color = if pct == 0 { axis_color } else { grid_color };
+                        p.line((px, y), (px + pw, y), 1.0, color);
+                        if matches!(pct, 0 | 50 | 100) {
+                            let label = format!("{pct}%");
+                            let lw = p.measure(label_font, &label);
+                            p.text(label_font, (px - lw - 6.0, y - 6.0), label, label_color);
+                        }
+                    }
+                    p.line((px, py), (px, py + ph), 1.0, axis_color);
+
+                    let mid_ts = window_start + window_end.saturating_sub(window_start) / 2;
+                    let ticks = [
+                        (window_start, 0.0_f32),
+                        (mid_ts, 0.5_f32),
+                        (window_end, 1.0_f32),
+                    ];
+                    for (ts, align) in ticks {
+                        let label = format_axis_time(ts, tz_offset, show_date);
+                        let lw = p.measure(label_font, &label);
+                        let x = (px + pw * align - lw * align).clamp(px, (w - lw).max(px));
+                        p.text(label_font, (x, py + ph + 6.0), label, label_color);
+                    }
+
+                    let single_series = chart_series.len() == 1;
+                    let plot_bounds = Rect::new(px, py, pw, ph);
+                    let charge_ring = Color::hex(0xFACC15);
+
+                    for series in &chart_series {
+                        if series.points.is_empty() {
+                            continue;
+                        }
+                        let coords: Vec<(f32, f32, bool)> = series
+                            .points
+                            .iter()
+                            .map(|pt| {
+                                let frac = (pt.timestamp_unix.saturating_sub(window_start) as f32
+                                    / span)
+                                    .clamp(0.0, 1.0);
+                                let x = px + pw * frac;
+                                let y = py + ph * (1.0 - f32::from(pt.percent) / 100.0);
+                                (x, y, pt.charging)
+                            })
+                            .collect();
+
+                        if coords.len() >= 2 {
+                            let mut line = Path::new();
+                            line.move_to(coords[0].0, coords[0].1);
+                            for &(x, y, _) in &coords[1..] {
+                                line.line_to(x, y);
+                            }
+
+                            if single_series {
+                                let mut area = Path::new();
+                                area.move_to(coords[0].0, py + ph);
+                                for &(x, y, _) in &coords {
+                                    area.line_to(x, y);
+                                }
+                                if let Some(&(last_x, _, _)) = coords.last() {
+                                    area.line_to(last_x, py + ph);
+                                }
+                                area.close();
+                                let stops = [
+                                    ColorStop::new(series.color.alpha(0.24), 0.0),
+                                    ColorStop::new(series.color.alpha(0.02), 1.0),
+                                ];
+                                p.fill_path_gradient(
+                                    &area,
+                                    FillRule::NonZero,
+                                    GradientShape::Linear(180.0),
+                                    &stops,
+                                    plot_bounds,
+                                );
+                            }
+
+                            p.stroke_path(
+                                &line,
+                                StrokeStyle::new(2.0)
+                                    .cap(LineCap::Round)
+                                    .join(LineJoin::Round),
+                                series.color,
+                            );
+                        }
+
+                        let dense = coords.len() > 60;
+                        let charge_step = (coords.len() / 60).max(1);
+                        let last_idx = coords.len() - 1;
+                        for (idx, &(x, y, charging)) in coords.iter().enumerate() {
+                            let is_endpoint = idx == 0 || idx == last_idx;
+                            let show_charging = charging && (!dense || idx % charge_step == 0);
+                            if dense && !is_endpoint && !show_charging {
+                                continue;
+                            }
+                            let r = if is_endpoint { 3.2 } else { 2.5 };
+                            if charging {
+                                p.circle((x, y), r + 1.8, 1.5, charge_ring);
+                            }
+                            p.rounded(
+                                Rect::new(x - r, y - r, r * 2.0, r * 2.0),
+                                r,
+                                series.color,
+                            );
+                        }
+                    }
+                });
+            });
+
+            // Legend + summary statistics
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                for series in &series_list {
+                    let dot_color = series.color;
+                    let name = series.name.clone();
+                    ui.row().items_center().gap(4).children(|ui| {
+                        ui.canvas(8, 8).paint(move |p| {
+                            p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_color);
+                        });
+                        ui.text(name).muted().truncate();
+                    });
+                }
+                ui.spacer();
+            });
+
+            let mut min_pct = u8::MAX;
+            let mut max_pct = u8::MIN;
+            let mut latest_ts = 0u64;
+            let mut latest_pct = 0u8;
+            for series in &series_list {
+                for pt in &series.points {
+                    min_pct = min_pct.min(pt.percent);
+                    max_pct = max_pct.max(pt.percent);
+                    if pt.timestamp_unix >= latest_ts {
+                        latest_ts = pt.timestamp_unix;
+                        latest_pct = pt.percent;
+                    }
+                }
+            }
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text(format!(
+                    "采样 {total_points} 条 | 最低 {min_pct}% | 最高 {max_pct}% | 最新 {latest_pct}%"
+                ))
+                .muted();
+                ui.spacer();
+                if ui.button("清空历史").small().ghost().clicked() {
+                    self.history.clear();
+                    if self.mode == RunMode::Tray {
+                        self.emit(UiAction::ClearHistory);
+                    }
+                }
+            });
+        }
+
+        if total_points == 0 && !self.history.is_empty() {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.spacer();
+                if ui.button("清空历史").small().ghost().clicked() {
+                    self.history.clear();
+                    if self.mode == RunMode::Tray {
+                        self.emit(UiAction::ClearHistory);
+                    }
+                }
+            });
+        }
+    }
+
+    fn render_about_tab(&mut self, ui: &mut Ui<'_>) {
+        ui.card().w_fill().children(|ui| {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                if let Some(icon) = load_app_icon() {
+                    ui.image(&icon).size(44, 44).alt("Device Battery");
+                }
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.heading("Device Battery");
+                    ui.text(format!("版本 v{}", env!("CARGO_PKG_VERSION"))).muted();
+                    ui.text("轻量级 Windows 无线外设电量托盘监控").muted();
+                });
+            });
+        });
+
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
+                ui.heading("项目仓库");
+                ui.text(REPO_URL).mono().truncate();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    if ui.button("打开仓库").small().primary().clicked() {
+                        open_url(REPO_URL);
+                    }
+                    let copy_label = if self.repo_copied_until.is_some() {
+                        "已复制"
+                    } else {
+                        "复制地址"
+                    };
+                    if ui.button(copy_label).small().clicked() {
+                        ui.copy_text(REPO_URL);
+                        self.repo_copied_until = Some(Instant::now() + COPY_FEEDBACK_DURATION);
+                    }
+                });
+            });
+        });
+
+        let cfg_path = default_config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "不可用".to_string());
+        let hist_path = default_history_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "不可用".to_string());
+        ui.card().w_fill().children(|ui| {
+            ui.column().w_fill().gap(4).children(|ui| {
+                ui.text("本地数据路径").muted();
+                ui.text(format!("配置: {cfg_path}")).muted().truncate();
+                ui.text(format!("历史: {hist_path}")).muted().truncate();
+            });
+        });
+    }
+}
+
+#[derive(Clone)]
+struct ChartPoint {
+    timestamp_unix: u64,
+    percent: u8,
+    charging: bool,
+}
+
+#[derive(Clone)]
+struct ChartSeries {
+    name: String,
+    color: Color,
+    points: Vec<ChartPoint>,
+}
+
+fn device_series_color(kind: DeviceKind) -> Color {
+    match kind {
+        DeviceKind::Mouse => Color::hex(0x0284C7),
+        DeviceKind::Keyboard => Color::hex(0x7C3AED),
+        DeviceKind::Headset => Color::hex(0x0F766E),
+        DeviceKind::Gamepad => Color::hex(0xDB2777),
+        DeviceKind::Other => Color::hex(0x64748B),
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn format_axis_time(unix_secs: u64, tz_offset_secs: i64, show_date: bool) -> String {
+    let local = unix_secs as i64 + tz_offset_secs;
+    let days = local.div_euclid(86_400);
+    let secs_of_day = local.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    if show_date {
+        let (_, month, day) = civil_from_days(days);
+        format!("{month:02}/{day:02} {hour:02}:{min:02}")
+    } else {
+        format!("{hour:02}:{min:02}")
+    }
+}
+
+#[cfg(windows)]
+fn local_tz_offset_secs() -> i64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    unsafe extern "system" {
+        fn GetSystemTime(lp_system_time: *mut SystemTime);
+        fn GetLocalTime(lp_local_time: *mut SystemTime);
+    }
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let mut utc = SystemTime::default();
+        let mut local = SystemTime::default();
+        unsafe {
+            GetSystemTime(&mut utc);
+            GetLocalTime(&mut local);
+        }
+        let to_secs = |t: &SystemTime| {
+            let days = days_from_civil(i64::from(t.year), u32::from(t.month), u32::from(t.day));
+            days * 86_400 + i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second)
+        };
+        let raw = to_secs(&local) - to_secs(&utc);
+        ((raw + if raw >= 0 { 30 } else { -30 }) / 60) * 60
+    })
+}
+
+#[cfg(not(windows))]
+fn local_tz_offset_secs() -> i64 {
+    0
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
     }
 }
 
@@ -1086,6 +1695,7 @@ pub fn compute_popup_position(
 /// Launch the interactive P0/P2 CPUI popup + settings demo window.
 pub fn run_demo(
     readings: Vec<BatteryReading>,
+    initial_history: Vec<HistorySample>,
     config: AppConfig,
     opaque: bool,
 ) -> Result<(), cpui::Error> {
@@ -1104,12 +1714,17 @@ pub fn run_demo(
             .transparent(true)
             .always_on_top(true);
     }
-    cpui::run(options, BatteryUiApp::new_live(readings, config, opaque))
+    cpui::run(
+        options,
+        BatteryUiApp::new_live(readings, config, opaque).with_history(initial_history),
+    )
 }
 
 /// Launch the daily-usable background tray CPUI application.
+#[allow(clippy::too_many_arguments)]
 pub fn run_tray_app(
     initial_readings: Vec<BatteryReading>,
+    initial_history: Vec<HistorySample>,
     config: AppConfig,
     events: Receiver<UiEvent>,
     on_action: impl Fn(UiAction) + 'static,
@@ -1126,6 +1741,7 @@ pub fn run_tray_app(
     );
     let app = BatteryUiApp::new_tray(
         initial_readings,
+        initial_history,
         config,
         events,
         on_action,
@@ -1291,5 +1907,87 @@ mod tests {
         let icon = load_app_icon().expect("embedded app.ico should contain a valid PNG frame");
         assert_eq!(icon.size(), (64, 64));
         assert!(icon.rgba().chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn format_axis_time_handles_offsets_and_date_mode() {
+        // 2025-01-01 00:00:00 UTC = 1_735_689_600
+        let base = 1_735_689_600u64;
+        assert_eq!(format_axis_time(base, 0, false), "00:00");
+        assert_eq!(format_axis_time(base, 8 * 3600, false), "08:00");
+        assert_eq!(format_axis_time(base, 8 * 3600, true), "01/01 08:00");
+        assert_eq!(format_axis_time(base, -5 * 3600, true), "12/31 19:00");
+    }
+
+    #[test]
+    fn settings_tabs_render_cleanly_including_history_and_about() {
+        let now = current_unix_secs();
+        let samples = vec![
+            HistorySample {
+                timestamp_unix: now.saturating_sub(1800),
+                device_id: "logi-046d-c547-slot1".into(),
+                display_name: "罗技无线鼠标".into(),
+                kind: DeviceKind::Mouse,
+                percent: 90,
+                charge_state: ChargeState::Discharging,
+                voltage_mv: Some(4010),
+            },
+            HistorySample {
+                timestamp_unix: now.saturating_sub(600),
+                device_id: "logi-046d-c547-slot1".into(),
+                display_name: "罗技无线鼠标".into(),
+                kind: DeviceKind::Mouse,
+                percent: 84,
+                charge_state: ChargeState::Discharging,
+                voltage_mv: Some(3980),
+            },
+            HistorySample {
+                timestamp_unix: now.saturating_sub(1200),
+                device_id: "aula-3554-fa09".into(),
+                display_name: "狼蛛无线键盘".into(),
+                kind: DeviceKind::Keyboard,
+                percent: 48,
+                charge_state: ChargeState::Charging,
+                voltage_mv: None,
+            },
+            HistorySample {
+                timestamp_unix: now.saturating_sub(60),
+                device_id: "aula-3554-fa09".into(),
+                display_name: "狼蛛无线键盘".into(),
+                kind: DeviceKind::Keyboard,
+                percent: 62,
+                charge_state: ChargeState::Charging,
+                voltage_mv: None,
+            },
+        ];
+
+        let mut target = Offscreen::new_transparent(540.0, 620.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(Theme::light());
+        let settings = BatteryUiApp::settings_window();
+        ctx.set_windows(settings, &[Window::MAIN, settings]);
+
+        let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Devices,
+            SettingsTab::History,
+            SettingsTab::About,
+        ] {
+            app.settings_tab = tab;
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn, "empty-history tab {tab:?} should draw");
+        }
+
+        // Now render History tab with multi-device samples (and single-device gradient fill).
+        app = app.with_history(samples);
+        app.settings_tab = SettingsTab::History;
+        app.history_range = HistoryRange::Hour1;
+        let out_multi = ctx.frame(&mut target, &mut app);
+        assert!(out_multi.drawn && out_multi.damaged > 0.0);
+
+        app.history_device_filter = Some("logi-046d-c547-slot1".into());
+        app.history_range = HistoryRange::Day7;
+        let out_single = ctx.frame(&mut target, &mut app);
+        assert!(out_single.drawn && out_single.damaged > 0.0);
     }
 }
