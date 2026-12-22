@@ -58,7 +58,7 @@ pwsh -File packaging\build-release.ps1
    通过 Windows SDK `makeappx.exe` 生成。
    - **签名说明**：Windows 侧载安装 MSIX 要求安装包已由受信任证书签名。
      - 生产/发布签名：`pwsh -File packaging\build-release.ps1 -CertPfx <证书.pfx> -CertPassword <密码> -Publisher "<证书Subject>"`
-     - 本地测试自签名：`pwsh -File packaging\build-release.ps1 -SelfSign`（仅生成测试 `.pfx` 并签名，不会自动改动系统受信任根证书库；如需本机测试安装，请手动信任证书并安装 MSIX）。
+     - 本地测试自签名：`pwsh -File packaging\build-release.ps1 -SelfSign`（默认复用 `.local-cert/device-battery-dev-selfsigned.pfx` 便于覆盖升级，同时导出无私钥免密码的 `.cer` 公钥证书；如需强制重新生成可加 `-NewCert` 或 `make pkg-selfsign NEW_CERT=1`；脚本不会自动改动系统受信任根证书库）。
 
 ## 任务栏常驻显示提示
 

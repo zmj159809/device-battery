@@ -1,6 +1,8 @@
 /target
 /dist
+/.local-cert
 *.pfx
+*.cer
 **/*.rs.bk
 *.pdb
 *.log

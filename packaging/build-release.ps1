@@ -1,5 +1,6 @@
 param(
     [switch]$SelfSign,
+    [switch]$NewCert,
     [string]$CertPfx = "",
     [string]$CertPassword = "",
     [string]$Publisher = "CN=DeviceBattery",
@@ -134,16 +135,41 @@ if ($LASTEXITCODE -ne 0) { throw "makeappx.exe failed" }
 # Optional MSIX signing
 if ($SelfSign -and -not $CertPfx) {
     if (-not $SignTool) { throw "signtool.exe not found for -SelfSign" }
-    Write-Host "==> Creating local dev self-signed certificate (not added to Trusted Root)..."
-    $Cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher -KeyUsage DigitalSignature `
-        -FriendlyName "DeviceBattery Dev Code Signing" -CertStoreLocation "Cert:\CurrentUser\My" `
-        -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
-    $TempPwd = "device-battery-dev"
-    $SecurePwd = ConvertTo-SecureString -String $TempPwd -Force -AsPlainText
-    $CertPfx = Join-Path $DistDir "device-battery-dev-selfsigned.pfx"
-    Export-PfxCertificate -Cert $Cert -FilePath $CertPfx -Password $SecurePwd | Out-Null
-    $CertPassword = $TempPwd
-    Remove-Item "Cert:\CurrentUser\My\$($Cert.Thumbprint)" -ErrorAction SilentlyContinue
+    $LocalCertDir = Join-Path $Root ".local-cert"
+    New-Item -ItemType Directory -Force -Path $LocalCertDir | Out-Null
+    $DefaultPfx = Join-Path $LocalCertDir "device-battery-dev-selfsigned.pfx"
+    $DefaultCer = Join-Path $LocalCertDir "device-battery-dev-selfsigned.cer"
+    $LegacyPfx = Join-Path $DistDir "device-battery-dev-selfsigned.pfx"
+    $UsePwd = if ($CertPassword) { $CertPassword } else { "device-battery-dev" }
+    $SecurePwd = ConvertTo-SecureString -String $UsePwd -Force -AsPlainText
+
+    if (-not $NewCert -and -not (Test-Path $DefaultPfx) -and (Test-Path $LegacyPfx)) {
+        Write-Host "==> Migrating existing dev certificate from dist/ to .local-cert/..."
+        Move-Item $LegacyPfx $DefaultPfx -Force
+    }
+
+    if ($NewCert -or -not (Test-Path $DefaultPfx)) {
+        Write-Host "==> Creating local dev self-signed certificate in .local-cert/ (not added to Trusted Root)..."
+        $Cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher -KeyUsage DigitalSignature `
+            -FriendlyName "DeviceBattery Dev Code Signing" -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+        Export-PfxCertificate -Cert $Cert -FilePath $DefaultPfx -Password $SecurePwd | Out-Null
+        Export-Certificate -Cert $Cert -FilePath $DefaultCer | Out-Null
+        Write-Host "    Created certificate Thumbprint=$($Cert.Thumbprint)"
+        Remove-Item "Cert:\CurrentUser\My\$($Cert.Thumbprint)" -ErrorAction SilentlyContinue
+    } else {
+        $ExistingCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($DefaultPfx, $UsePwd)
+        Write-Host "==> Reusing existing dev certificate: $DefaultPfx (Thumbprint=$($ExistingCert.Thumbprint))"
+        if (-not (Test-Path $DefaultCer)) {
+            [System.IO.File]::WriteAllBytes($DefaultCer, $ExistingCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            Write-Host "    Exported public certificate: $DefaultCer"
+        }
+        $ExistingCert.Dispose()
+    }
+
+    $CertPfx = $DefaultPfx
+    $CertPassword = $UsePwd
+    Write-Host "    Public cert (no password, safe to trust/share): $DefaultCer"
 }
 
 if ($CertPfx) {

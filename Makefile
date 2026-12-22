@@ -68,8 +68,8 @@ assets: ## 重新生成 assets/app.ico 与 MSIX PNG 资源
 pkg: ## 生成 ZIP / setup.exe / MSIX（未签名，可传 TARGET_DIR=...）
 	@if ('$(TARGET_DIR)' -ne '') { pwsh -File packaging/build-release.ps1 -TargetDir '$(TARGET_DIR)' } else { pwsh -File packaging/build-release.ps1 }
 
-pkg-selfsign: ## 生成三种安装包并对 MSIX 自签名（可传 TARGET_DIR=...）
-	@if ('$(TARGET_DIR)' -ne '') { pwsh -File packaging/build-release.ps1 -SelfSign -TargetDir '$(TARGET_DIR)' } else { pwsh -File packaging/build-release.ps1 -SelfSign }
+pkg-selfsign: ## 生成三种安装包并对 MSIX 自签名（默认复用 .local-cert/，传 NEW_CERT=1 强制重签）
+	@if ('$(NEW_CERT)' -eq '1') { if ('$(TARGET_DIR)' -ne '') { pwsh -File packaging/build-release.ps1 -SelfSign -NewCert -TargetDir '$(TARGET_DIR)' } else { pwsh -File packaging/build-release.ps1 -SelfSign -NewCert } } else { if ('$(TARGET_DIR)' -ne '') { pwsh -File packaging/build-release.ps1 -SelfSign -TargetDir '$(TARGET_DIR)' } else { pwsh -File packaging/build-release.ps1 -SelfSign } }
 
 clean-dist: ## 清理 dist/ 打包输出目录
 	@if (Test-Path dist) { Remove-Item dist -Recurse -Force; Write-Host 'dist/ removed' } else { Write-Host 'dist/ not found' }
