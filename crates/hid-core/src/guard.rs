@@ -15,8 +15,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetPreparsedData,
-    HidP_InitializeReportForID, HidP_Output, PHIDP_PREPARSED_DATA,
+    HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_InitializeReportForID,
+    HidP_Output, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
@@ -26,7 +26,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
     WriteFile,
 };
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows_core::PCWSTR;
 
@@ -103,14 +103,19 @@ fn verify_output_report_id(
     Ok(())
 }
 
-/// Execute an overlapped `ReadFile` with guaranteed cancellation/drain before returning.
+enum ReadRequest<'a> {
+    Input(&'a mut [u8]),
+    DualSenseCalibration(&'a mut [u8]),
+}
+
 fn read_overlapped(
     handle: HANDLE,
     event: HANDLE,
-    buf: &mut [u8],
+    request: ReadRequest<'_>,
     timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<usize, HidCoreError> {
-    if buf.is_empty() {
+    if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
         return Ok(0);
     }
     unsafe {
@@ -122,27 +127,67 @@ fn read_overlapped(
     };
     let mut transferred: u32 = 0;
 
-    let res = unsafe { ReadFile(handle, Some(buf), Some(&mut transferred), Some(&mut overlapped)) };
+    let (op, res) = match request {
+        ReadRequest::Input([]) => return Ok(0),
+        ReadRequest::Input(buf) => ("ReadFile", unsafe {
+            ReadFile(
+                handle,
+                Some(buf),
+                Some(&mut transferred),
+                Some(&mut overlapped),
+            )
+        }),
+        ReadRequest::DualSenseCalibration(buf) => {
+            // hidclass.h: HID_OUT_CTL_CODE(100) returns data in the output buffer.
+            const IOCTL_HID_GET_FEATURE: u32 = 0x000b_0192;
+            buf[0] = 0x05;
+            ("IOCTL_HID_GET_FEATURE", unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_HID_GET_FEATURE,
+                    None,
+                    0,
+                    Some(buf.as_mut_ptr().cast()),
+                    buf.len() as u32,
+                    Some(&mut transferred),
+                    Some(&mut overlapped),
+                )
+            })
+        }
+    };
     match res {
         Ok(()) => Ok(transferred as usize),
         Err(err) => {
             if err.code().0 as u32 != (0x8007_0000 | ERROR_IO_PENDING.0)
                 && unsafe { GetLastError() } != ERROR_IO_PENDING
             {
-                return Err(HidCoreError::IoFailed {
-                    op: "ReadFile",
-                    source: err,
-                });
+                return Err(HidCoreError::IoFailed { op, source: err });
             }
-            let wait = unsafe { WaitForSingleObject(event, clamp_timeout_ms(timeout)) };
+            // Keep a single read pending between stop checks so a late device reply isn't lost.
+            let wait = if let Some(stop) = stop {
+                let start = std::time::Instant::now();
+                loop {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break WAIT_TIMEOUT;
+                    }
+                    let wait = unsafe {
+                        WaitForSingleObject(event, clamp_timeout_ms(remaining).clamp(1, 100))
+                    };
+                    if wait != WAIT_TIMEOUT {
+                        break wait;
+                    }
+                }
+            } else {
+                unsafe { WaitForSingleObject(event, clamp_timeout_ms(timeout)) }
+            };
             if wait == WAIT_OBJECT_0 {
                 let mut completed: u32 = 0;
-                unsafe { GetOverlappedResult(handle, &overlapped, &mut completed, false) }.map_err(
-                    |e| HidCoreError::IoFailed {
+                unsafe { GetOverlappedResult(handle, &overlapped, &mut completed, false) }
+                    .map_err(|e| HidCoreError::IoFailed {
                         op: "GetOverlappedResult(Read)",
                         source: e,
-                    },
-                )?;
+                    })?;
                 Ok(completed as usize)
             } else if wait == WAIT_TIMEOUT {
                 // Cancel and wait synchronously so the kernel never writes to `buf` after return.
@@ -205,12 +250,11 @@ fn write_overlapped(
             let wait = unsafe { WaitForSingleObject(event, clamp_timeout_ms(timeout)) };
             if wait == WAIT_OBJECT_0 {
                 let mut completed: u32 = 0;
-                unsafe { GetOverlappedResult(handle, &overlapped, &mut completed, false) }.map_err(
-                    |e| HidCoreError::IoFailed {
+                unsafe { GetOverlappedResult(handle, &overlapped, &mut completed, false) }
+                    .map_err(|e| HidCoreError::IoFailed {
                         op: "GetOverlappedResult(Write)",
                         source: e,
-                    },
-                )?;
+                    })?;
                 Ok(completed as usize)
             } else {
                 unsafe {
@@ -241,6 +285,7 @@ pub struct GuardedHidDevice {
     writes_used: usize,
     validator: WriteValidator,
     write_timeout: Duration,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl GuardedHidDevice {
@@ -292,7 +337,12 @@ impl GuardedHidDevice {
             writes_used: 0,
             validator,
             write_timeout: Duration::from_millis(500),
+            stop: None,
         })
+    }
+
+    pub fn set_stop_flag(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) {
+        self.stop = Some(stop);
     }
 
     pub fn writes_used(&self) -> usize {
@@ -307,6 +357,13 @@ impl GuardedHidDevice {
 
 impl HidTransport for GuardedHidDevice {
     fn write_output(&mut self, report: &[u8]) -> Result<usize, HidCoreError> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(HidCoreError::PolicyRejected("polling stopped".into()));
+        }
         if self.writes_used >= self.max_writes {
             return Err(HidCoreError::WriteBudgetExhausted {
                 limit: self.max_writes,
@@ -320,18 +377,57 @@ impl HidTransport for GuardedHidDevice {
         }
         (self.validator)(report).map_err(HidCoreError::PolicyRejected)?;
         self.writes_used += 1;
-        write_overlapped(self.handle.0, self.write_event.0, report, self.write_timeout)
+        write_overlapped(
+            self.handle.0,
+            self.write_event.0,
+            report,
+            self.write_timeout,
+        )
     }
 
     fn read_input(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, HidCoreError> {
-        read_overlapped(self.handle.0, self.read_event.0, buf, timeout)
+        read_overlapped(
+            self.handle.0,
+            self.read_event.0,
+            ReadRequest::Input(buf),
+            timeout,
+            self.stop.as_deref(),
+        )
     }
+}
+
+fn dualsense_calibration_len(info: &HidInterfaceInfo) -> Option<usize> {
+    if !matches!(
+        (info.vendor_id, info.product_id, info.usage_page, info.usage),
+        (0x054c, 0x0ce6 | 0x0df2, 1, 5)
+    ) || !(78..=4096).contains(&info.input_report_len)
+        || !(41..=4096).contains(&info.feature_report_len)
+        || !info
+            .input_reports
+            .iter()
+            .any(|r| r.report_id == 0x31 && r.proven_bytes == 78)
+        || !info
+            .feature_reports
+            .iter()
+            .any(|r| r.report_id == 5 && r.proven_bytes == 41)
+    {
+        return None;
+    }
+    let parent = info.physical_parent_id.as_deref().unwrap_or_default();
+    let path = info.path.to_ascii_lowercase();
+    let bluetooth = parent.starts_with("pnp:bthenum\\")
+        || path.contains("hid#{00001124-0000-1000-8000-00805f9b34fb}")
+        || path.contains("hid#bthenum");
+    (bluetooth && !parent.starts_with("pnp:usb\\vid_054c&pid_"))
+        .then_some(usize::from(info.feature_report_len))
 }
 
 /// Read-only Windows HID handle (`GENERIC_READ` only). Exposes zero write operations.
 pub struct PassiveHidReader {
     handle: OwnedHandle,
     read_event: OwnedHandle,
+    calibration_len: Option<usize>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl PassiveHidReader {
@@ -353,11 +449,42 @@ impl PassiveHidReader {
         };
         let handle = OwnedHandle(raw);
         let read_event = create_manual_event()?;
-        Ok(Self { handle, read_event })
+        Ok(Self {
+            handle,
+            read_event,
+            calibration_len: dualsense_calibration_len(info),
+            stop: None,
+        })
+    }
+
+    pub fn set_stop_flag(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) {
+        self.stop = Some(stop);
+    }
+
+    pub fn read_dualsense_calibration(&mut self, stop: &std::sync::atomic::AtomicBool) -> bool {
+        let Some(len) = self.calibration_len.take() else {
+            return false;
+        };
+        // Windows expects the collection's maximum Feature length, not just the 41-byte report.
+        let mut buf = vec![0; len];
+        let result = read_overlapped(
+            self.handle.0,
+            self.read_event.0,
+            ReadRequest::DualSenseCalibration(&mut buf),
+            Duration::from_millis(250),
+            Some(stop),
+        );
+        matches!(result, Ok(n) if (41..=len).contains(&n) && buf[0] == 0x05)
     }
 
     pub fn read_input(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, HidCoreError> {
-        read_overlapped(self.handle.0, self.read_event.0, buf, timeout)
+        read_overlapped(
+            self.handle.0,
+            self.read_event.0,
+            ReadRequest::Input(buf),
+            timeout,
+            self.stop.as_deref(),
+        )
     }
 }
 
@@ -429,6 +556,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calibration_requires_a_proven_bluetooth_dualsense_collection() {
+        let report = |report_id, proven_bytes| crate::topology::ReportIdCap {
+            report_id,
+            proven_bytes,
+            value_caps: 1,
+            button_caps: 0,
+        };
+        let mut info = HidInterfaceInfo {
+            path: "hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6".into(),
+            vendor_id: 0x054c,
+            product_id: 0x0ce6,
+            usage_page: 1,
+            usage: 5,
+            input_report_len: 78,
+            input_reports: vec![report(0x31, 78)],
+            feature_report_len: 64,
+            feature_reports: vec![report(5, 41)],
+            output_report_len: 0,
+            output_reports: vec![],
+            version_number: 0,
+            manufacturer: None,
+            product: None,
+            interface_number: None,
+            physical_parent_id: None,
+            dev_instance_id: None,
+            has_battery_usage: false,
+        };
+        assert_eq!(dualsense_calibration_len(&info), Some(64));
+        info.product_id = 0x0df2;
+        info.path = "hid#controller".into();
+        info.physical_parent_id = Some("pnp:bthenum\\controller\\1".into());
+        info.feature_report_len = 41;
+        assert_eq!(dualsense_calibration_len(&info), Some(41));
+        for change in [
+            |i: &mut HidInterfaceInfo| i.product_id = 0x09cc,
+            |i: &mut HidInterfaceInfo| i.vendor_id = 0x1234,
+            |i: &mut HidInterfaceInfo| i.usage = 4,
+            |i: &mut HidInterfaceInfo| i.usage_page = 2,
+            |i: &mut HidInterfaceInfo| i.physical_parent_id = None,
+            |i: &mut HidInterfaceInfo| {
+                i.physical_parent_id = Some("pnp:usb\\vid_054c&pid_0df2\\1".into())
+            },
+            |i: &mut HidInterfaceInfo| i.feature_reports.clear(),
+            |i: &mut HidInterfaceInfo| i.feature_reports[0].report_id = 6,
+            |i: &mut HidInterfaceInfo| i.feature_reports[0].proven_bytes = 40,
+            |i: &mut HidInterfaceInfo| i.feature_report_len = 40,
+            |i: &mut HidInterfaceInfo| i.feature_report_len = 4097,
+            |i: &mut HidInterfaceInfo| i.input_reports[0].report_id = 1,
+            |i: &mut HidInterfaceInfo| i.input_reports[0].proven_bytes = 77,
+        ] {
+            let mut invalid = info.clone();
+            change(&mut invalid);
+            assert_eq!(dualsense_calibration_len(&invalid), None);
+        }
+    }
+
+    #[test]
     fn mock_guard_enforces_length_policy_and_budget() {
         let validator: WriteValidator = Box::new(|frame| {
             if frame[0] == 0x13 && frame[1] == 0x4A {
@@ -472,10 +656,16 @@ mod tests {
         ));
 
         let mut buf = [0u8; 20];
-        let n = mock.read_input(&mut buf, Duration::from_millis(50)).unwrap();
+        let n = mock
+            .read_input(&mut buf, Duration::from_millis(50))
+            .unwrap();
         assert_eq!(n, 7);
         assert_eq!(buf[5], 77);
         // Empty queue returns clean 0 timeout
-        assert_eq!(mock.read_input(&mut buf, Duration::from_millis(50)).unwrap(), 0);
+        assert_eq!(
+            mock.read_input(&mut buf, Duration::from_millis(50))
+                .unwrap(),
+            0
+        );
     }
 }

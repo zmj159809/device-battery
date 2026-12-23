@@ -12,6 +12,10 @@ use core_model::BatteryReading;
 pub trait BatteryProvider: Send + Sync {
     fn id(&self) -> &'static str;
     fn poll(&mut self) -> Vec<BatteryReading>;
+
+    fn poll_with_control(&mut self, _control: &scheduler::SchedulerControl) -> Vec<BatteryReading> {
+        self.poll()
+    }
 }
 
 pub fn redact_identifier(raw: &str) -> String {
@@ -29,7 +33,5 @@ pub fn default_providers() -> Vec<Box<dyn BatteryProvider>> {
         Box::new(aula_keyboard::AulaKeyboardProvider::new()),
         Box::new(aula_sonix::AulaSonixProvider::new()),
         Box::new(peripheral_hid::PeripheralHid),
-        Box::new(std_hid_battery::StdHidBatteryProvider::new()),
-        Box::new(win_bluetooth::WinBluetoothProvider::new()),
     ]
 }

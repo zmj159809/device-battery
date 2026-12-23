@@ -9,7 +9,8 @@
   - 狼蛛 / BY 共享 `3554:FA09` 2.4G 无线键盘（含通用型号充电状态校验解析）
   - 狼蛛 Sonix / HFD 扩展协议族
   - 新增协议（待实机复验）：ATK A9 Air+ 鼠标 `373B:1278`、HyperX Cloud Alpha Wireless 耳机 `03F0:098D`、VGN 2.4G 键盘 `320F:5088`（同 ID 的其他型号不保证兼容）
-  - Sony DualSense、DualSense Edge、DualShock 4（待实机复验）：只读 USB / 蓝牙完整输入报告，按电量档位估算百分比，不主动切换手柄模式
+  - Sony DualSense、DualSense Edge、DualShock 4（待实机复验）：按 USB / 蓝牙完整输入报告的电量档位估算百分比。仅 DualSense / Edge 蓝牙在被动监听未取得有效电量且报告描述符匹配时，每轮最多读取一次校准 Feature `0x05`，可能使手柄进入扩展模式；随后再监听 `0x31`，不发送输出报告。USB 和 DualShock 4 保持被动监听
+  - 上述新增设备最多并发查询 4 台。能通过 USB 物理父设备、HID 路径或唯一蓝牙设备容器确认同一设备时，优先使用专用协议的实时读数，再使用标准 HID 或 Windows 蓝牙读数
   - 标准 HID Battery Usage 页面
   - Windows 原生蓝牙 PnP 电量读取
 - **系统托盘常驻**：

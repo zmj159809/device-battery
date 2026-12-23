@@ -24,9 +24,16 @@ impl BatteryScheduler {
 
     /// Execute one full poll across all providers and merge with sleep-preservation cache.
     pub fn poll_once(&mut self) -> Vec<BatteryReading> {
+        self.poll_with_control(&SchedulerControl::new())
+    }
+
+    fn poll_with_control(&mut self, control: &SchedulerControl) -> Vec<BatteryReading> {
         let mut fresh = Vec::new();
         for provider in &mut self.providers {
-            fresh.extend(provider.poll());
+            if control.is_stopped() {
+                return Vec::new();
+            }
+            fresh.extend(provider.poll_with_control(control));
         }
 
         let mut merged = Vec::with_capacity(fresh.len());
@@ -67,10 +74,10 @@ impl BatteryScheduler {
 #[derive(Clone)]
 pub struct SchedulerControl {
     shared: Arc<(Mutex<ControlState>, Condvar)>,
+    pub(crate) stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct ControlState {
-    stop: bool,
     wake: bool,
     interval: Duration,
 }
@@ -78,7 +85,6 @@ struct ControlState {
 impl Default for ControlState {
     fn default() -> Self {
         Self {
-            stop: false,
             wake: false,
             interval: Duration::from_secs(60),
         }
@@ -89,6 +95,7 @@ impl SchedulerControl {
     pub fn new() -> Self {
         Self {
             shared: Arc::new((Mutex::new(ControlState::default()), Condvar::new())),
+            stopped: Arc::default(),
         }
     }
 
@@ -120,10 +127,13 @@ impl SchedulerControl {
 
     pub fn stop(&self) {
         let (lock, cvar) = &*self.shared;
-        if let Ok(mut st) = lock.lock() {
-            st.stop = true;
-            cvar.notify_all();
-        }
+        let _guard = lock.lock();
+        self.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        cvar.notify_all();
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn wait_next_poll(&self, last_poll: Instant) -> bool {
@@ -132,7 +142,7 @@ impl SchedulerControl {
             return true;
         };
         loop {
-            if st.stop {
+            if self.is_stopped() {
                 return true;
             }
             if st.wake {
@@ -173,7 +183,10 @@ where
     thread::Builder::new()
         .name("device-battery-poller".into())
         .spawn(move || loop {
-            let readings = scheduler.poll_once();
+            let readings = scheduler.poll_with_control(&control);
+            if control.is_stopped() {
+                break;
+            }
             let polled_at = Instant::now();
             on_update(readings);
             if control.wait_next_poll(polled_at) {
@@ -242,6 +255,26 @@ mod tests {
         assert_eq!(r2[0].percent, Some(74));
         assert!(r2[0].asleep);
         assert_eq!(r2[0].confirmed_at_unix, 1000);
+    }
+
+    #[test]
+    fn stop_during_a_poll_skips_remaining_providers_and_update() {
+        struct Stopper;
+        impl BatteryProvider for Stopper {
+            fn id(&self) -> &'static str { "stop" }
+            fn poll(&mut self) -> Vec<BatteryReading> { panic!("missing control") }
+            fn poll_with_control(&mut self, control: &SchedulerControl) -> Vec<BatteryReading> {
+                assert!(!control.is_stopped());
+                control.stop();
+                Vec::new()
+            }
+        }
+        let control = SchedulerControl::new();
+        let scheduler = BatteryScheduler::new(vec![Box::new(Stopper), Box::new(Stopper)]);
+        spawn_polling_loop(scheduler, Duration::from_secs(1), control.clone(), |_| {
+            panic!("published an interrupted poll")
+        }).join().unwrap();
+        assert!(control.is_stopped());
     }
 
     #[test]

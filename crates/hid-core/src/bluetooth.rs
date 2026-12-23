@@ -146,6 +146,20 @@ fn read_guid_prop(dev_inst: u32, key: &DEVPROPKEY) -> Option<String> {
     ))
 }
 
+fn locate_devnode(id: &str) -> Option<u32> {
+    let wide_id = to_wide_null(id);
+    let mut dev_inst = 0;
+    let cr = unsafe {
+        CM_Locate_DevNodeW(&mut dev_inst, PCWSTR(wide_id.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+    };
+    (cr == CR_SUCCESS && dev_inst != 0).then_some(dev_inst)
+}
+
+pub fn device_container_id(instance_id: &str) -> Option<String> {
+    read_guid_prop(locate_devnode(instance_id)?, &KEY_CONTAINER_ID)
+        .filter(|id| id != "00000000-0000-0000-0000-000000000000" && id != "00000000-0000-0000-ffff-ffffffffffff")
+}
+
 /// Enumerate present Bluetooth PnP devnodes (`BTHENUM`, `BTHLE`, `BTHLEDEVICE`) and read their
 /// native Windows battery property (`DEVPKEY_Device_BatteryLevel`) without PowerShell.
 pub fn discover_bluetooth_pnp() -> Result<Vec<BluetoothPnpDevice>, HidCoreError> {
@@ -192,14 +206,9 @@ pub fn discover_bluetooth_pnp() -> Result<Vec<BluetoothPnpDevice>, HidCoreError>
             continue;
         }
 
-        let wide_id = to_wide_null(&id);
-        let mut dev_inst: u32 = 0;
-        let cr = unsafe {
-            CM_Locate_DevNodeW(&mut dev_inst, PCWSTR(wide_id.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
-        };
-        if cr != CR_SUCCESS || dev_inst == 0 {
+        let Some(dev_inst) = locate_devnode(&id) else {
             continue;
-        }
+        };
 
         let friendly = read_string_prop(dev_inst, &KEY_FRIENDLY_NAME);
         let desc = read_string_prop(dev_inst, &KEY_DEVICE_DESC);

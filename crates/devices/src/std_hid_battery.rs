@@ -47,29 +47,30 @@ impl BatteryProvider for StdHidBatteryProvider {
     }
 
     fn poll(&mut self) -> Vec<BatteryReading> {
-        let now = unix_now();
         discover_standard_hid_batteries()
             .into_iter()
-            .map(|r| {
-                let id_suffix = r
-                    .physical_parent_id
-                    .as_deref()
-                    .unwrap_or(r.path.as_str());
-                BatteryReading {
-                    device_id: format!("stdhid-{:04x}-{:04x}-{}", r.vendor_id, r.product_id, id_suffix),
-                    display_name: r.name.clone(),
-                    kind: infer_kind(&r.name),
-                    connection: ConnectionKind::Unknown,
-                    percent: Some(r.percent),
-                    charge_state: ChargeState::Unknown,
-                    voltage_mv: None,
-                    asleep: false,
-                    vendor_id: Some(r.vendor_id),
-                    product_id: Some(r.product_id),
-                    provider: "std_hid_battery".into(),
-                    confirmed_at_unix: now,
-                }
-            })
+            .map(standard_reading)
             .collect()
+    }
+}
+
+pub(crate) fn standard_reading(r: hid_core::std_battery::StdHidBatteryReading) -> BatteryReading {
+    let id_suffix = r.physical_parent_id.as_deref().unwrap_or(&r.path);
+    BatteryReading {
+        device_id: format!(
+            "stdhid-{:04x}-{:04x}-{}",
+            r.vendor_id, r.product_id, id_suffix
+        ),
+        kind: infer_kind(&r.name),
+        display_name: r.name,
+        connection: ConnectionKind::Unknown,
+        percent: Some(r.percent),
+        charge_state: ChargeState::Unknown,
+        voltage_mv: None,
+        asleep: false,
+        vendor_id: Some(r.vendor_id),
+        product_id: Some(r.product_id),
+        provider: "std_hid_battery".into(),
+        confirmed_at_unix: unix_now(),
     }
 }

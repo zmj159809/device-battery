@@ -1,6 +1,11 @@
 use crate::BatteryProvider;
+use crate::scheduler::SchedulerControl;
+use crate::std_hid_battery::standard_reading;
+use crate::win_bluetooth::WinBluetoothProvider;
 use core_model::{BatteryReading, ChargeState, ConnectionKind, DeviceKind};
+use hid_core::bluetooth::device_container_id;
 use hid_core::guard::{GuardedHidDevice, HidTransport, PassiveHidReader, WriteValidator};
+use hid_core::std_battery::read_standard_hid_battery;
 use hid_core::topology::{HidInterfaceInfo, discover_hid_topology};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -135,8 +140,12 @@ fn allow_only<const N: usize, const K: usize>(packets: [[u8; N]; K]) -> WriteVal
 fn open<const N: usize, const K: usize>(
     info: &HidInterfaceInfo,
     packets: [[u8; N]; K],
+    control: &SchedulerControl,
 ) -> Option<GuardedHidDevice> {
-    GuardedHidDevice::open(info, Some(packets[0][0]), N, K, allow_only(packets)).ok()
+    let mut device =
+        GuardedHidDevice::open(info, Some(packets[0][0]), N, K, allow_only(packets)).ok()?;
+    device.set_stop_flag(control.stopped.clone());
+    Some(device)
 }
 
 fn query<const N: usize>(
@@ -303,36 +312,88 @@ fn sony_report(model: Model, connection: ConnectionKind, raw: &[u8]) -> Option<S
     })
 }
 
+trait SonyReader {
+    fn input(&mut self, buf: &mut [u8], timeout: Duration) -> Option<usize>;
+    fn calibration(&mut self, control: &SchedulerControl) -> bool;
+}
+
+impl SonyReader for PassiveHidReader {
+    fn input(&mut self, buf: &mut [u8], timeout: Duration) -> Option<usize> {
+        self.read_input(buf, timeout).ok()
+    }
+
+    fn calibration(&mut self, control: &SchedulerControl) -> bool {
+        self.read_dualsense_calibration(&control.stopped)
+    }
+}
+
+fn listen_sony(
+    reader: &mut impl SonyReader,
+    model: Model,
+    connection: ConnectionKind,
+    input_len: u16,
+    control: &SchedulerControl,
+) -> Option<Sample> {
+    let mut raw = vec![0; usize::from(input_len)];
+    for pass in 0..2 {
+        if pass == 1
+            && (control.is_stopped()
+                || connection != ConnectionKind::Bluetooth
+                || !matches!(model, Model::DualSense | Model::Edge)
+                || !reader.calibration(control))
+        {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        // After calibration, hidclass.sys may still hold buffered 0x01 basic reports.
+        let max_reads = if pass == 0 { 16 } else { 64 };
+        for _ in 0..max_reads {
+            if control.is_stopped() {
+                return None;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let n = reader.input(&mut raw, remaining)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(sample) = sony_report(model, connection, &raw[..n]) {
+                return Some(sample);
+            }
+        }
+    }
+    None
+}
+
 fn read_device(
     info: &HidInterfaceInfo,
     model: Model,
     connection: ConnectionKind,
+    control: &SchedulerControl,
 ) -> Option<ReadOutcome> {
     match model {
         Model::Atk => {
             let mut nonce = [0; 4];
             getrandom::fill(&mut nonce).ok()?;
             let packets = atk_packets(nonce);
-            atk(&mut open(info, packets)?, &packets).map(ReadOutcome::Reading)
+            atk(&mut open(info, packets, control)?, &packets).map(ReadOutcome::Reading)
         }
-        Model::HyperX => hyperx(&mut open(info, hyperx_packets())?).map(ReadOutcome::Reading),
-        Model::Vgn => vgn(&mut open(info, [vgn_packet()])?),
+        Model::HyperX => {
+            hyperx(&mut open(info, hyperx_packets(), control)?).map(ReadOutcome::Reading)
+        }
+        Model::Vgn => vgn(&mut open(info, [vgn_packet()], control)?),
         _ => {
             let mut reader = PassiveHidReader::open(info).ok()?;
-            let mut raw = vec![0; usize::from(info.input_report_len)];
-            let deadline = Instant::now() + Duration::from_millis(250);
-            for _ in 0..16 {
-                let n = reader
-                    .read_input(&mut raw, deadline.checked_duration_since(Instant::now())?)
-                    .ok()?;
-                if n == 0 {
-                    break;
-                }
-                if let Some(sample) = sony_report(model, connection, &raw[..n]) {
-                    return Some(ReadOutcome::Reading(sample));
-                }
-            }
-            None
+            reader.set_stop_flag(control.stopped.clone());
+            listen_sony(
+                &mut reader,
+                model,
+                connection,
+                info.input_report_len,
+                control,
+            )
+            .map(ReadOutcome::Reading)
         }
     }
 }
@@ -361,16 +422,141 @@ fn candidates(
         .filter(|(_, (info, model, _))| *model != Model::Vgn || receiver_reports_match(info, 4, 64))
 }
 
+fn peripheral_id(info: &HidInterfaceInfo, identity: &str) -> String {
+    format!(
+        "hid-{:04x}-{:04x}-{}",
+        info.vendor_id,
+        info.product_id,
+        crate::redact_identifier(identity)
+    )
+}
+
+struct SourceMap<'a> {
+    standard: BTreeMap<(u16, u16, &'a str), String>,
+    bluetooth: BTreeMap<String, Option<&'a HidInterfaceInfo>>,
+}
+
+impl<'a> SourceMap<'a> {
+    fn new(interfaces: &'a [HidInterfaceInfo], container: impl Fn(&str) -> Option<String>) -> Self {
+        let mut standard = BTreeMap::new();
+        let mut bluetooth = BTreeMap::new();
+        for (identity, (info, _, connection)) in candidates(interfaces) {
+            let id = peripheral_id(info, identity);
+            standard.insert((info.vendor_id, info.product_id, identity), id);
+            if connection == ConnectionKind::Bluetooth
+                && let Some(key) = info.dev_instance_id.as_deref().and_then(&container)
+            {
+                // Never collapse two controllers merely because Windows groups them together.
+                bluetooth
+                    .entry(format!("bt-{key}"))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(info));
+            }
+        }
+        if !bluetooth.is_empty() {
+            // A controller's standard battery usage may live on a different HID collection.
+            for info in interfaces.iter().filter(|i| i.has_battery_usage) {
+                if let Some(key) = info.dev_instance_id.as_deref().and_then(&container)
+                    && let Some(Some(pad)) = bluetooth.get(&format!("bt-{key}"))
+                    && (pad.vendor_id, pad.product_id) == (info.vendor_id, info.product_id)
+                {
+                    standard
+                        .entry((info.vendor_id, info.product_id, info.path.as_str()))
+                        .or_insert_with(|| peripheral_id(pad, &pad.path));
+                }
+            }
+        }
+        Self {
+            standard,
+            bluetooth,
+        }
+    }
+
+    fn bluetooth_id(&self, key: &str) -> Option<&str> {
+        self.standard_id(self.bluetooth.get(key).copied().flatten()?)
+    }
+
+    fn standard_id(&self, info: &'a HidInterfaceInfo) -> Option<&str> {
+        let lookup = |key: &'a str| {
+            self.standard
+                .get(&(info.vendor_id, info.product_id, key))
+                .map(String::as_str)
+        };
+        lookup(&info.path).or_else(|| info.physical_parent_id.as_deref().and_then(lookup))
+    }
+}
+
+fn merge_fallback(
+    readings: &mut Vec<BatteryReading>,
+    mut fallback: BatteryReading,
+    target: Option<&str>,
+) {
+    if let Some(id) = target {
+        fallback.device_id = id.into();
+        if let Some(current) = readings.iter_mut().find(|r| r.device_id == id) {
+            if current.asleep && !fallback.asleep {
+                if !current.display_name.is_empty() {
+                    fallback.display_name = std::mem::take(&mut current.display_name);
+                }
+                if fallback.kind == DeviceKind::Other {
+                    fallback.kind = current.kind;
+                }
+                if fallback.connection == ConnectionKind::Unknown {
+                    fallback.connection = current.connection;
+                }
+                fallback.vendor_id = fallback.vendor_id.or(current.vendor_id);
+                fallback.product_id = fallback.product_id.or(current.product_id);
+                *current = fallback;
+            }
+            return;
+        }
+    }
+    readings.push(fallback);
+}
+
 impl BatteryProvider for PeripheralHid {
     fn id(&self) -> &'static str {
         "peripheral_hid"
     }
 
     fn poll(&mut self) -> Vec<BatteryReading> {
+        self.poll_with_control(&SchedulerControl::new())
+    }
+
+    fn poll_with_control(&mut self, control: &SchedulerControl) -> Vec<BatteryReading> {
         let Ok(scan) = discover_hid_topology() else {
-            return vec![];
+            if control.is_stopped() {
+                return vec![];
+            }
+            return WinBluetoothProvider.poll();
         };
-        self.poll_interfaces(&scan.interfaces, read_device)
+        let mut readings =
+            self.poll_interfaces(&scan.interfaces, control, |info, model, connection| {
+                read_device(info, model, connection, control)
+            });
+        if control.is_stopped() {
+            return vec![];
+        }
+        let sources = SourceMap::new(&scan.interfaces, device_container_id);
+        for info in &scan.interfaces {
+            if control.is_stopped() {
+                return vec![];
+            }
+            let target = sources.standard_id(info);
+            if target.is_some_and(|id| readings.iter().any(|r| r.device_id == id && !r.asleep)) {
+                continue;
+            }
+            if let Some(raw) = read_standard_hid_battery(info) {
+                merge_fallback(&mut readings, standard_reading(raw), target);
+            }
+        }
+        if !control.is_stopped() {
+            for reading in WinBluetoothProvider.poll() {
+                let target = sources.bluetooth_id(&reading.device_id);
+                merge_fallback(&mut readings, reading, target);
+            }
+        }
+        readings
     }
 }
 
@@ -378,25 +564,41 @@ impl PeripheralHid {
     fn poll_interfaces(
         &self,
         interfaces: &[HidInterfaceInfo],
-        mut read: impl FnMut(&HidInterfaceInfo, Model, ConnectionKind) -> Option<ReadOutcome>,
+        control: &SchedulerControl,
+        read: impl Fn(&HidInterfaceInfo, Model, ConnectionKind) -> Option<ReadOutcome> + Sync,
     ) -> Vec<BatteryReading> {
-        candidates(interfaces)
-            .filter_map(|(identity, (info, model, connection))| {
-                let (percent, charge_state, voltage_mv, confirmed_at_unix) =
-                    match read(info, model, connection)? {
-                        ReadOutcome::Reading(sample) => (
-                            Some(sample.percent),
-                            sample.state,
-                            sample.mv,
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs(),
-                        ),
-                        ReadOutcome::Asleep => (None, ChargeState::Unknown, None, 0),
-                    };
+        let jobs: Vec<_> = candidates(interfaces).collect();
+        let count = jobs.len().min(4);
+        let pending = std::sync::Mutex::new(jobs.into_iter());
+        let worker = || {
+            let mut readings = Vec::new();
+            while !control.is_stopped() {
+                let Some((identity, (info, model, connection))) = pending.lock().unwrap().next()
+                else {
+                    break;
+                };
+                let Some(outcome) = read(info, model, connection) else {
+                    continue;
+                };
+                let (percent, charge_state, voltage_mv, confirmed_at_unix) = match outcome {
+                    ReadOutcome::Reading(sample) => (
+                        Some(sample.percent),
+                        sample.state,
+                        sample.mv,
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs(),
+                    ),
+                    ReadOutcome::Asleep => (None, ChargeState::Unknown, None, 0),
+                };
                 let (name, kind) = match model {
-                    Model::Atk => ("ATK A9 Air+", DeviceKind::Mouse),
+                    Model::Atk => (
+                        info.product.as_deref().map(str::trim)
+                            .filter(|name| !name.is_empty() && !name.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+                            .unwrap_or("ATK 无线鼠标"),
+                        DeviceKind::Mouse,
+                    ),
                     Model::HyperX => ("HyperX Cloud Alpha Wireless", DeviceKind::Headset),
                     Model::Vgn => (
                         info.product
@@ -409,13 +611,8 @@ impl PeripheralHid {
                     Model::Edge => ("Sony DualSense Edge", DeviceKind::Gamepad),
                     Model::DualShock => ("Sony DualShock 4", DeviceKind::Gamepad),
                 };
-                Some(BatteryReading {
-                    device_id: format!(
-                        "hid-{:04x}-{:04x}-{}",
-                        info.vendor_id,
-                        info.product_id,
-                        crate::redact_identifier(identity)
-                    ),
+                readings.push(BatteryReading {
+                    device_id: peripheral_id(info, identity),
                     display_name: name.into(),
                     kind,
                     connection,
@@ -427,9 +624,18 @@ impl PeripheralHid {
                     product_id: Some(info.product_id),
                     provider: self.id().into(),
                     confirmed_at_unix,
-                })
-            })
-            .collect()
+                });
+            }
+            readings
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..count).map(|_| scope.spawn(worker)).collect();
+            let mut readings = worker();
+            for task in workers {
+                readings.extend(task.join().unwrap());
+            }
+            readings
+        })
     }
 }
 
@@ -466,6 +672,128 @@ mod tests {
             feature_reports: vec![],
             has_battery_usage: false,
         }
+    }
+
+    #[test]
+    fn atk_uses_clean_product_names_without_guessing_the_model() {
+        let mut mouse = interface(0x373b, 0x1278, 0xff02, 2, 8, 17);
+        for (product, expected) in [
+            (Some("  ATK F1 V3  "), "ATK F1 V3"),
+            (Some("\t "), "ATK 无线鼠标"),
+            (Some("ATK\u{202e}X"), "ATK 无线鼠标"),
+            (None, "ATK 无线鼠标"),
+        ] {
+            mouse.product = product.map(str::to_owned);
+            let result = PeripheralHid.poll_interfaces(
+                std::slice::from_ref(&mouse),
+                &SchedulerControl::new(),
+                |_, _, _| {
+                    Some(ReadOutcome::Reading(Sample {
+                        percent: 70,
+                        state: ChargeState::Discharging,
+                        mv: None,
+                    }))
+                },
+            );
+            assert_eq!(result[0].display_name, expected);
+        }
+    }
+
+    #[test]
+    fn same_model_receivers_use_separate_fallbacks_and_prefer_live_vendor_data() {
+        let first = interface(0x320f, 0x5088, 0xff1c, 0x92, 4, 64);
+        let mut second = first.clone();
+        second.physical_parent_id = Some("pnp:usb\\vid_320f&pid_5088\\2".into());
+        let mut battery = first.clone();
+        battery.usage_page = 6;
+        battery.path.push_str("-battery");
+        let devices = [first, second, battery];
+        let sources = SourceMap::new(&devices, |_| None);
+        let first_id = sources.standard_id(&devices[2]).unwrap();
+        let second_id = sources.standard_id(&devices[1]).unwrap();
+        assert_ne!(first_id, second_id);
+        let mut readings =
+            PeripheralHid.poll_interfaces(&devices, &SchedulerControl::new(), |info, _, _| {
+                (info.physical_parent_id == devices[0].physical_parent_id).then_some(
+                    ReadOutcome::Reading(Sample {
+                        percent: 63,
+                        state: ChargeState::Unknown,
+                        mv: None,
+                    }),
+                )
+            });
+        let mut fallback = readings[0].clone();
+        fallback.provider = "std_hid_battery".into();
+        fallback.device_id = "stdhid-other".into();
+        fallback.percent = Some(20);
+        merge_fallback(&mut readings, fallback.clone(), Some(first_id));
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].percent, Some(63));
+        merge_fallback(&mut readings, fallback, Some(second_id));
+        assert_eq!(readings.len(), 2);
+        assert_eq!(readings[1].device_id, second_id);
+        assert_eq!(readings[1].percent, Some(20));
+    }
+
+    #[test]
+    fn bluetooth_uses_unique_containers_not_shared_adapter_or_model() {
+        let mut pad = interface(0x054c, 0x0ce6, 1, 5, 0x31, 78);
+        pad.path = "hid#bthenum#1".into();
+        pad.physical_parent_id = Some("pnp:usb\\vid_1234&pid_5678\\adapter".into());
+        pad.dev_instance_id = Some("first".into());
+        let mut other = pad.clone();
+        other.path = "hid#bthenum#2".into();
+        other.dev_instance_id = Some("second".into());
+        let mut battery = pad.clone();
+        battery.path.push_str("-battery");
+        battery.usage_page = 6;
+        battery.has_battery_usage = true;
+        let pads = [pad, other, battery];
+        let sources = SourceMap::new(&pads, |id| Some(id.to_string()));
+        assert_eq!(
+            sources.bluetooth_id("bt-first"),
+            sources.standard_id(&pads[0])
+        );
+        assert_eq!(sources.standard_id(&pads[2]), sources.standard_id(&pads[0]));
+        assert_ne!(
+            sources.bluetooth_id("bt-first"),
+            sources.bluetooth_id("bt-second")
+        );
+        let ambiguous = SourceMap::new(&pads, |_| Some("shared".into()));
+        assert_eq!(ambiguous.bluetooth_id("bt-shared"), None);
+        assert_eq!(ambiguous.standard_id(&pads[2]), None);
+        assert!(SourceMap::new(&pads, |_| None).bluetooth.is_empty());
+    }
+
+    #[test]
+    fn independent_queries_overlap_and_stop_before_starting_queued_devices() {
+        use std::sync::{Condvar, Mutex};
+        let devices: Vec<_> = (0..12)
+            .map(|i| {
+                let mut info = interface(0x320f, 0x5088, 0xff1c, 0x92, 4, 64);
+                info.physical_parent_id = Some(format!("pnp:usb\\vid_320f&pid_5088\\{i}"));
+                info
+            })
+            .collect();
+        let control = SchedulerControl::new();
+        let started = Mutex::new(0);
+        let ready = Condvar::new();
+        let readings = PeripheralHid.poll_interfaces(&devices, &control, |_, _, _| {
+            let mut n = started.lock().unwrap();
+            *n += 1;
+            if *n == 4 {
+                control.stop();
+                ready.notify_all();
+            } else {
+                let (_guard, timeout) = ready
+                    .wait_timeout_while(n, Duration::from_secs(2), |v| *v < 4)
+                    .unwrap();
+                assert!(!timeout.timed_out());
+            }
+            None
+        });
+        assert!(readings.is_empty());
+        assert_eq!(*started.lock().unwrap(), 4);
     }
 
     #[test]
@@ -802,7 +1130,9 @@ mod tests {
         other.path.push_str("-other");
         other.output_reports.clear();
         let readings =
-            PeripheralHid.poll_interfaces(&[valid, other], |_, _, _| panic!("unexpected open"));
+            PeripheralHid.poll_interfaces(&[valid, other], &SchedulerControl::new(), |_, _, _| {
+                panic!("unexpected open")
+            });
         assert!(readings.is_empty());
         let mut io = MockHidTransport::new(64, 1, allow_only([vgn_packet()]), []);
         assert!(io.write_output(&[4; 64]).is_err());
@@ -822,13 +1152,17 @@ mod tests {
 
             fn poll(&mut self) -> Vec<BatteryReading> {
                 let Some(frame) = self.0.next() else {
-                    return PeripheralHid
-                        .poll_interfaces(&[], |_, _, _| panic!("receiver removed"));
+                    return PeripheralHid.poll_interfaces(
+                        &[],
+                        &SchedulerControl::new(),
+                        |_, _, _| panic!("receiver removed"),
+                    );
                 };
                 let info = interface(0x320f, 0x5088, 0xff1c, 0x92, 4, 64);
-                let mut io = MockHidTransport::new(64, 1, allow_only([vgn_packet()]), [frame]);
-                PeripheralHid.poll_interfaces(&[info], |_, model, _| {
+                PeripheralHid.poll_interfaces(&[info], &SchedulerControl::new(), |_, model, _| {
                     assert_eq!(model, Model::Vgn);
+                    let mut io =
+                        MockHidTransport::new(64, 1, allow_only([vgn_packet()]), [frame.clone()]);
                     vgn(&mut io)
                 })
             }
@@ -877,6 +1211,225 @@ mod tests {
         assert_eq!(history.record_readings(&wake, 1000, 60).len(), 1);
         assert_eq!(alerts.evaluate(&wake, &config).len(), 1);
         assert!(scheduler.poll_once().is_empty());
+    }
+
+    #[derive(Default)]
+    struct SonyReplay {
+        inputs: std::collections::VecDeque<Vec<u8>>,
+        reads: usize,
+        calibrations: usize,
+        calibration_ok: bool,
+        stop_on_read: Option<SchedulerControl>,
+    }
+
+    impl SonyReader for SonyReplay {
+        fn input(&mut self, buf: &mut [u8], timeout: Duration) -> Option<usize> {
+            assert!(timeout <= Duration::from_millis(250));
+            self.reads += 1;
+            if let Some(control) = &self.stop_on_read {
+                control.stop();
+            }
+            let raw = self.inputs.pop_front()?;
+            buf[..raw.len()].copy_from_slice(&raw);
+            Some(raw.len())
+        }
+
+        fn calibration(&mut self, control: &SchedulerControl) -> bool {
+            assert!(!control.is_stopped());
+            self.calibrations += 1;
+            self.calibration_ok
+        }
+    }
+
+    fn full_dualsense_frame() -> Vec<u8> {
+        let mut frame = vec![0; 78];
+        frame[0] = 0x31;
+        frame[54] = 0x17;
+        let crc = crc32fast::hash(&[&[0xa1][..], &frame[..74]].concat());
+        frame[74..].copy_from_slice(&crc.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn dualsense_prefers_passive_input_and_retries_after_basic_mode() {
+        for model in [Model::DualSense, Model::Edge] {
+            for fallback in [false, true] {
+                let mut reader = SonyReplay {
+                    calibration_ok: true,
+                    ..Default::default()
+                };
+                if fallback {
+                    reader.inputs.extend([vec![1; 10], vec![]]);
+                }
+                reader.inputs.push_back(full_dualsense_frame());
+                let sample = listen_sony(
+                    &mut reader,
+                    model,
+                    ConnectionKind::Bluetooth,
+                    78,
+                    &SchedulerControl::new(),
+                )
+                .unwrap();
+                assert_eq!((sample.percent, sample.state), (75, ChargeState::Charging));
+                assert_eq!(reader.calibrations, usize::from(fallback));
+                assert_eq!(reader.reads, if fallback { 3 } else { 1 });
+            }
+        }
+    }
+
+    #[test]
+    fn dualsense_feature_failure_and_bad_crc_never_produce_a_sample() {
+        for calibration_ok in [false, true] {
+            let mut corrupt = full_dualsense_frame();
+            corrupt[54] ^= 1;
+            let mut reader = SonyReplay {
+                inputs: [vec![], corrupt, vec![]].into(),
+                calibration_ok,
+                ..Default::default()
+            };
+            assert_eq!(
+                listen_sony(
+                    &mut reader,
+                    Model::DualSense,
+                    ConnectionKind::Bluetooth,
+                    78,
+                    &SchedulerControl::new()
+                ),
+                None
+            );
+            assert_eq!(reader.calibrations, 1);
+            assert_eq!(reader.reads, if calibration_ok { 3 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn merge_fallback_preserves_metadata_of_asleep_vendor_reading() {
+        let mut readings = vec![BatteryReading {
+            device_id: "hid-320f-5088-id:1".into(),
+            display_name: "VGN S99".into(),
+            kind: DeviceKind::Keyboard,
+            connection: ConnectionKind::Receiver24G,
+            percent: None,
+            charge_state: ChargeState::Unknown,
+            voltage_mv: None,
+            asleep: true,
+            vendor_id: Some(0x320f),
+            product_id: Some(0x5088),
+            provider: "peripheral_hid".into(),
+            confirmed_at_unix: 0,
+        }];
+        let fallback = BatteryReading {
+            device_id: "stdhid-other".into(),
+            display_name: "USB Receiver".into(),
+            kind: DeviceKind::Other,
+            connection: ConnectionKind::Unknown,
+            percent: Some(42),
+            charge_state: ChargeState::Unknown,
+            voltage_mv: None,
+            asleep: false,
+            vendor_id: None,
+            product_id: None,
+            provider: "std_hid_battery".into(),
+            confirmed_at_unix: 100,
+        };
+        merge_fallback(&mut readings, fallback, Some("hid-320f-5088-id:1"));
+        assert_eq!(readings.len(), 1);
+        let merged = &readings[0];
+        assert_eq!(merged.device_id, "hid-320f-5088-id:1");
+        assert_eq!(merged.display_name, "VGN S99");
+        assert_eq!(merged.kind, DeviceKind::Keyboard);
+        assert_eq!(merged.connection, ConnectionKind::Receiver24G);
+        assert_eq!(merged.percent, Some(42));
+        assert!(!merged.asleep);
+        assert_eq!(merged.provider, "std_hid_battery");
+        assert_eq!(merged.vendor_id, Some(0x320f));
+        assert_eq!(merged.product_id, Some(0x5088));
+    }
+
+    #[test]
+    fn dualsense_drains_stale_basic_reports_after_calibration() {
+        let mut inputs: std::collections::VecDeque<_> = vec![vec![1; 10]; 16 + 32].into();
+        inputs.push_back(full_dualsense_frame());
+        let mut reader = SonyReplay {
+            inputs,
+            calibration_ok: true,
+            ..Default::default()
+        };
+        let sample = listen_sony(
+            &mut reader,
+            Model::DualSense,
+            ConnectionKind::Bluetooth,
+            78,
+            &SchedulerControl::new(),
+        )
+        .unwrap();
+        assert_eq!((sample.percent, sample.state), (75, ChargeState::Charging));
+        assert_eq!((reader.reads, reader.calibrations), (49, 1));
+    }
+
+    #[test]
+    fn dualsense_limits_basic_mode_to_two_windows_and_one_feature() {
+        let mut reader = SonyReplay {
+            inputs: vec![vec![1; 10]; 100].into(),
+            calibration_ok: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            listen_sony(
+                &mut reader,
+                Model::Edge,
+                ConnectionKind::Bluetooth,
+                78,
+                &SchedulerControl::new()
+            ),
+            None
+        );
+        assert_eq!((reader.reads, reader.calibrations), (80, 1));
+    }
+
+    #[test]
+    fn sony_skips_feature_for_usb_dualshock_stop_and_read_error() {
+        for (model, connection) in [
+            (Model::DualSense, ConnectionKind::WiredUsb),
+            (Model::Edge, ConnectionKind::WiredUsb),
+            (Model::DualShock, ConnectionKind::Bluetooth),
+            (Model::DualShock, ConnectionKind::WiredUsb),
+        ] {
+            let mut reader = SonyReplay {
+                inputs: [vec![]].into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                listen_sony(&mut reader, model, connection, 78, &SchedulerControl::new()),
+                None
+            );
+            assert_eq!((reader.reads, reader.calibrations), (1, 0));
+        }
+        let control = SchedulerControl::new();
+        let mut reader = SonyReplay::default();
+        assert_eq!(
+            listen_sony(
+                &mut reader,
+                Model::Edge,
+                ConnectionKind::Bluetooth,
+                78,
+                &control
+            ),
+            None
+        );
+        reader.stop_on_read = Some(control.clone());
+        reader.inputs.push_back(vec![]);
+        assert_eq!(
+            listen_sony(
+                &mut reader,
+                Model::Edge,
+                ConnectionKind::Bluetooth,
+                78,
+                &control
+            ),
+            None
+        );
+        assert_eq!((reader.reads, reader.calibrations), (2, 0));
     }
 
     #[test]
