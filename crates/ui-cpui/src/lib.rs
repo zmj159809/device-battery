@@ -1367,6 +1367,7 @@ impl BatteryUiApp {
         ui.key(&dev.device_id, |ui| {
             with_card_transition(ui, width, progress, |ui| {
                 skin_card_shell(ui, skin, palette, width, 12.0, 6.0, true, |ui| {
+                    let kind = dev.kind;
                     let pct = dev.percent;
                     let charge = dev.charge_state;
                     let asleep = dev.asleep;
@@ -1385,6 +1386,7 @@ impl BatteryUiApp {
                                 p,
                                 skin,
                                 &palette,
+                                kind,
                                 pct,
                                 charge,
                                 asleep,

@@ -1,6 +1,6 @@
 //! Visual skin presets, WCAG-verified palettes, and canvas painters for the battery popup.
 
-use core_model::{ChargeState, PopupLayout, PopupSkin};
+use core_model::{ChargeState, DeviceKind, PopupLayout, PopupSkin};
 use cpui::{
     Color, ColorStop, Font, GradientShape, LineCap, Painter, Path, Rect, StrokeStyle,
 };
@@ -386,14 +386,15 @@ pub fn paint_card_chrome(p: &mut Painter<'_>, rect: Rect, skin: PopupSkin, palet
     }
 }
 
-/// Paints the ring-mode battery indicator for `skin`.
+/// Paints the ring-mode battery indicator for `skin` with an inner device-type glyph.
 ///
-/// For non-`Classic` skins, the percentage readout is rendered directly inside the ring.
+/// For non-`Classic` skins, the percentage readout is rendered below the glyph inside the ring.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_ring_indicator(
     p: &mut Painter<'_>,
     skin: PopupSkin,
     palette: &SkinPalette,
+    kind: DeviceKind,
     percent: Option<u8>,
     charge: ChargeState,
     asleep: bool,
@@ -421,6 +422,9 @@ pub fn paint_ring_indicator(
                 let mut arc = Path::new();
                 arc.arc(center, radius, start, end);
                 p.stroke_path(&arc, StrokeStyle::new(6.0).cap(LineCap::Round), c_start);
+            }
+            if min_dim >= 32.0 {
+                paint_device_glyph(p, kind, center, min_dim * 0.36, palette.fg.alpha(0.84));
             }
         }
         PopupSkin::Gauge => {
@@ -484,8 +488,17 @@ pub fn paint_ring_indicator(
             }
 
             if min_dim >= 56.0 {
-                let font = Font::ui(min_dim * 0.23).bold().tabular_nums();
-                draw_centered_text(p, center, 1.0, font, &pct_text, palette.fg);
+                paint_device_glyph(
+                    p,
+                    kind,
+                    (center.0, center.1 - min_dim * 0.14),
+                    min_dim * 0.19,
+                    palette.muted_fg.alpha(0.92),
+                );
+                let font = Font::ui(min_dim * 0.19).bold().tabular_nums();
+                draw_centered_text(p, center, min_dim * 0.13, font, &pct_text, palette.fg);
+            } else if min_dim >= 32.0 {
+                paint_device_glyph(p, kind, center, min_dim * 0.32, palette.muted_fg.alpha(0.92));
             }
         }
         PopupSkin::Matrix => {
@@ -511,8 +524,17 @@ pub fn paint_ring_indicator(
             }
 
             if min_dim >= 56.0 {
-                let font = Font::mono(min_dim * 0.22).bold().tabular_nums();
-                draw_centered_text(p, center, 0.0, font, &pct_text, palette.fg);
+                paint_device_glyph(
+                    p,
+                    kind,
+                    (center.0, center.1 - min_dim * 0.145),
+                    min_dim * 0.19,
+                    palette.muted_fg.alpha(0.92),
+                );
+                let font = Font::mono(min_dim * 0.18).bold().tabular_nums();
+                draw_centered_text(p, center, min_dim * 0.13, font, &pct_text, palette.fg);
+            } else if min_dim >= 32.0 {
+                paint_device_glyph(p, kind, center, min_dim * 0.32, palette.muted_fg.alpha(0.92));
             }
         }
         PopupSkin::Telemetry => {
@@ -557,8 +579,17 @@ pub fn paint_ring_indicator(
             }
 
             if min_dim >= 56.0 {
-                let font = Font::mono(min_dim * 0.21).bold().tabular_nums();
-                draw_centered_text(p, center, 0.0, font, &pct_text, palette.fg);
+                paint_device_glyph(
+                    p,
+                    kind,
+                    (center.0, center.1 - min_dim * 0.145),
+                    min_dim * 0.18,
+                    palette.chrome.alpha(0.88),
+                );
+                let font = Font::mono(min_dim * 0.175).bold().tabular_nums();
+                draw_centered_text(p, center, min_dim * 0.13, font, &pct_text, palette.fg);
+            } else if min_dim >= 32.0 {
+                paint_device_glyph(p, kind, center, min_dim * 0.30, palette.chrome.alpha(0.88));
             }
         }
         PopupSkin::Soft => {
@@ -598,9 +629,142 @@ pub fn paint_ring_indicator(
             }
 
             if min_dim >= 56.0 {
-                let font = Font::ui(min_dim * 0.23).bold().tabular_nums();
-                draw_centered_text(p, center, 0.0, font, &pct_text, palette.fg);
+                paint_device_glyph(
+                    p,
+                    kind,
+                    (center.0, center.1 - min_dim * 0.145),
+                    min_dim * 0.19,
+                    palette.muted_fg.alpha(0.92),
+                );
+                let font = Font::ui(min_dim * 0.19).bold().tabular_nums();
+                draw_centered_text(p, center, min_dim * 0.13, font, &pct_text, palette.fg);
+            } else if min_dim >= 32.0 {
+                paint_device_glyph(p, kind, center, min_dim * 0.32, palette.muted_fg.alpha(0.92));
             }
+        }
+    }
+}
+
+/// Draws a crisp vector silhouette thumbnail representing `kind` inside a `size x size` box.
+fn paint_device_glyph(
+    p: &mut Painter<'_>,
+    kind: DeviceKind,
+    center: (f32, f32),
+    size: f32,
+    color: Color,
+) {
+    if size < 8.0 {
+        return;
+    }
+    let (cx, cy) = center;
+    let sw = (size * 0.085).clamp(1.1, 2.0);
+    let style = StrokeStyle::new(sw).cap(LineCap::Round);
+
+    match kind {
+        DeviceKind::Mouse => {
+            let bw = size * 0.60;
+            let bh = size * 0.88;
+            let bx = cx - bw * 0.5;
+            let by = cy - bh * 0.5;
+            let mut body = Path::new();
+            body.rounded_rect(Rect::new(bx, by, bw, bh), bw * 0.5);
+            p.stroke_path(&body, style, color);
+            // Center button split line + scroll wheel pill.
+            p.line((cx, by + sw * 0.4), (cx, by + bh * 0.36), sw * 0.75, color);
+            let ww = (size * 0.11).max(1.4);
+            let wh = (size * 0.19).max(2.2);
+            p.rounded(
+                Rect::new(cx - ww * 0.5, by + bh * 0.21, ww, wh),
+                ww * 0.5,
+                color,
+            );
+        }
+        DeviceKind::Keyboard => {
+            let bw = size * 0.96;
+            let bh = size * 0.60;
+            let bx = cx - bw * 0.5;
+            let by = cy - bh * 0.5;
+            let mut body = Path::new();
+            body.rounded_rect(Rect::new(bx, by, bw, bh), size * 0.11);
+            p.stroke_path(&body, style, color);
+            // Two rows of compact keycaps.
+            let kw = (size * 0.12).max(1.4);
+            let kh = (size * 0.095).max(1.2);
+            let pad_x = bw * 0.14;
+            let span_w = bw - pad_x * 2.0 - kw;
+            for row in 0..2 {
+                let ky = by + bh * (0.24 + row as f32 * 0.24);
+                for col in 0..4 {
+                    let kx = bx + pad_x + span_w * (col as f32 / 3.0);
+                    p.rounded(Rect::new(kx, ky, kw, kh), kh * 0.35, color);
+                }
+            }
+            // Spacebar along bottom row.
+            let sp_w = bw * 0.50;
+            let sp_y = by + bh * 0.73;
+            p.rounded(Rect::new(cx - sp_w * 0.5, sp_y, sp_w, kh), kh * 0.4, color);
+        }
+        DeviceKind::Headset => {
+            let arc_r = size * 0.36;
+            let arc_cy = cy + size * 0.02;
+            let mut headband = Path::new();
+            headband.arc((cx, arc_cy), arc_r, PI, TAU);
+            p.stroke_path(&headband, StrokeStyle::new(sw * 1.1).cap(LineCap::Round), color);
+            // Left and right ear cups.
+            let cw = (size * 0.20).max(2.0);
+            let ch = (size * 0.38).max(3.6);
+            let cup_y = arc_cy - ch * 0.08;
+            p.rounded(Rect::new(cx - arc_r - cw * 0.35, cup_y, cw, ch), cw * 0.45, color);
+            p.rounded(Rect::new(cx + arc_r - cw * 0.65, cup_y, cw, ch), cw * 0.45, color);
+        }
+        DeviceKind::Gamepad => {
+            let bw = size * 0.94;
+            let bh = size * 0.54;
+            let bx = cx - bw * 0.5;
+            let by = cy - bh * 0.5;
+            let mut body = Path::new();
+            body.rounded_rect(Rect::new(bx, by, bw, bh), bh * 0.46);
+            p.stroke_path(&body, style, color);
+            // Left D-pad cross.
+            let dx = bx + bw * 0.28;
+            let arm = size * 0.11;
+            let dsw = (sw * 0.85).max(1.1);
+            p.line((dx - arm, cy), (dx + arm, cy), dsw, color);
+            p.line((dx, cy - arm), (dx, cy + arm), dsw, color);
+            // Right diagonal face buttons.
+            let rx = bx + bw * 0.72;
+            let br = (size * 0.06).max(1.0);
+            let off = size * 0.085;
+            p.rounded(
+                Rect::new(rx - off - br, cy + off * 0.45 - br, br * 2.0, br * 2.0),
+                br,
+                color,
+            );
+            p.rounded(
+                Rect::new(rx + off - br, cy - off * 0.45 - br, br * 2.0, br * 2.0),
+                br,
+                color,
+            );
+        }
+        DeviceKind::Other => {
+            let side = size * 0.56;
+            let x0 = cx - side * 0.5;
+            let y0 = cy - side * 0.5;
+            let mut chip = Path::new();
+            chip.rounded_rect(Rect::new(x0, y0, side, side), size * 0.12);
+            p.stroke_path(&chip, style, color);
+            // Short pins along all four sides + center dot.
+            let pin = size * 0.12;
+            let off = side * 0.22;
+            let psw = (sw * 0.8).max(1.0);
+            for s in [-off, off] {
+                p.line((cx + s, y0), (cx + s, y0 - pin), psw, color);
+                p.line((cx + s, y0 + side), (cx + s, y0 + side + pin), psw, color);
+                p.line((x0, cy + s), (x0 - pin, cy + s), psw, color);
+                p.line((x0 + side, cy + s), (x0 + side + pin, cy + s), psw, color);
+            }
+            let dr = (size * 0.08).max(1.2);
+            p.rounded(Rect::new(cx - dr, cy - dr, dr * 2.0, dr * 2.0), dr, color);
         }
     }
 }
@@ -1079,5 +1243,80 @@ mod tests {
 
         let translucent = Color::hex(0x334455).alpha(0.3);
         assert_ne!(settle_color(translucent, false).a, translucent.a);
+    }
+
+    #[test]
+    fn ring_device_glyphs_differentiate_all_kinds_across_skins() {
+        struct RingApp {
+            skin: PopupSkin,
+            palette: SkinPalette,
+            kind: DeviceKind,
+        }
+        impl cpui::App for RingApp {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                let size = if self.skin == PopupSkin::Classic {
+                    76
+                } else {
+                    84
+                };
+                let skin = self.skin;
+                let palette = self.palette;
+                let kind = self.kind;
+                ui.column().fill().bg(palette.card_bg).children(|ui| {
+                    ui.canvas(size, size).paint(move |p| {
+                        paint_ring_indicator(
+                            p,
+                            skin,
+                            &palette,
+                            kind,
+                            Some(84),
+                            ChargeState::Discharging,
+                            false,
+                            20,
+                            true,
+                        );
+                    });
+                });
+            }
+        }
+
+        let kinds = [
+            DeviceKind::Mouse,
+            DeviceKind::Keyboard,
+            DeviceKind::Headset,
+            DeviceKind::Gamepad,
+            DeviceKind::Other,
+        ];
+        for skin in PopupSkin::ALL {
+            for dark in [false, true] {
+                let palette = skin_palette(skin, dark);
+                let mut frames = Vec::new();
+                for kind in kinds {
+                    let mut target = cpui::Offscreen::new_transparent(84.0, 84.0, 1.0).unwrap();
+                    let mut ctx = cpui::Context::new(if dark {
+                        cpui::Theme::dark()
+                    } else {
+                        cpui::Theme::light()
+                    });
+                    let mut app = RingApp {
+                        skin,
+                        palette,
+                        kind,
+                    };
+                    let out = ctx.frame(&mut target, &mut app);
+                    assert!(out.drawn && out.damaged > 0.0);
+                    frames.push((kind, target.snapshot().pixels.clone()));
+                }
+                for i in 0..frames.len() {
+                    for j in (i + 1)..frames.len() {
+                        assert_ne!(
+                            frames[i].1, frames[j].1,
+                            "skin={skin:?} dark={dark} glyphs {:?} and {:?} rendered identically",
+                            frames[i].0, frames[j].0
+                        );
+                    }
+                }
+            }
+        }
     }
 }
