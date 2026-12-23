@@ -15,8 +15,8 @@ pub use history::{
     load_history_from, save_history_to,
 };
 pub use projection::{
-    TrayCommand, TrayIconSpec, TraySlot, apply_device_overrides, format_reading_tooltip,
-    plan_tray_icons,
+    TrayCommand, TrayIconSpec, TraySlot, apply_device_links, apply_device_overrides,
+    format_reading_tooltip, plan_tray_icons,
 };
 
 /// Canonical public repository URL for this project.
@@ -144,13 +144,16 @@ pub enum TrayIconStyle {
     IconOnly,
 }
 
-/// Per-device user overrides (alias, visibility, ordering).
+/// Per-device user overrides (alias, visibility, ordering, optional cross-connection link).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DeviceOverride {
     pub alias: Option<String>,
     #[serde(default)]
     pub hidden: bool,
     pub sort_order: Option<i32>,
+    /// Optional target `device_id` to merge this entry into (e.g., linking BT and USB identities).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_to: Option<String>,
 }
 
 /// Lean application configuration persisted locally as TOML.

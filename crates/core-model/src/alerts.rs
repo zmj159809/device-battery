@@ -95,11 +95,12 @@ impl AlertTracker {
             }
 
             let guard_reset = charge_limit == 0
-                || reading.charge_state != ChargeState::Charging
+                || matches!(reading.charge_state, ChargeState::Discharging | ChargeState::Full)
                 || percent <= charge_limit.saturating_sub(ALERT_HYSTERESIS_PERCENT);
             if guard_reset {
                 self.charge_guard_fired.remove(&reading.device_id);
-            } else if percent >= charge_limit
+            } else if reading.charge_state == ChargeState::Charging
+                && percent >= charge_limit
                 && self.charge_guard_fired.insert(reading.device_id.clone())
             {
                 alerts.push(BatteryAlert {
@@ -228,5 +229,84 @@ mod tests {
         assert!(tracker.evaluate(&[reading("m1", None, ChargeState::Discharging, false)], &cfg).is_empty());
         assert!(tracker.evaluate(&[reading("k1", Some(95), ChargeState::Charging, true)], &cfg).is_empty());
         assert!(tracker.evaluate(&[reading("k1", None, ChargeState::Charging, false)], &cfg).is_empty());
+    }
+
+    #[test]
+    fn unknown_charge_state_does_not_reset_charge_guard_or_low_battery() {
+        let cfg = AppConfig {
+            low_battery_threshold: 20,
+            charge_guard_percent: 80,
+            ..AppConfig::default()
+        };
+        let mut tracker = AlertTracker::new();
+
+        // High battery with Unknown charge state must never trigger ChargeGuard initially.
+        assert!(
+            tracker
+                .evaluate(&[reading("vgn-hi", Some(95), ChargeState::Unknown, false)], &cfg)
+                .is_empty()
+        );
+        // Once it actually starts Charging at high battery, ChargeGuard must still fire.
+        assert_eq!(
+            tracker
+                .evaluate(&[reading("vgn-hi", Some(95), ChargeState::Charging, false)], &cfg)
+                .len(),
+            1
+        );
+
+        // ChargeGuard fires once, stays suppressed through Unknown, and resets only on Discharging/Full/hysteresis.
+        assert_eq!(
+            tracker
+                .evaluate(&[reading("hx-1", Some(82), ChargeState::Charging, false)], &cfg)
+                .len(),
+            1
+        );
+        assert!(
+            tracker
+                .evaluate(&[reading("hx-1", Some(82), ChargeState::Unknown, false)], &cfg)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .evaluate(&[reading("hx-1", Some(83), ChargeState::Charging, false)], &cfg)
+                .is_empty()
+        );
+        // Hysteresis drop still resets even when charge state is Unknown.
+        assert!(
+            tracker
+                .evaluate(&[reading("hx-1", Some(75), ChargeState::Unknown, false)], &cfg)
+                .is_empty()
+        );
+        assert_eq!(
+            tracker
+                .evaluate(&[reading("hx-1", Some(80), ChargeState::Charging, false)], &cfg)
+                .len(),
+            1
+        );
+        // Full also resets as before.
+        assert!(
+            tracker
+                .evaluate(&[reading("hx-1", Some(100), ChargeState::Full, false)], &cfg)
+                .is_empty()
+        );
+        assert_eq!(
+            tracker
+                .evaluate(&[reading("hx-1", Some(85), ChargeState::Charging, false)], &cfg)
+                .len(),
+            1
+        );
+
+        // LowBattery fires once and stays suppressed through Unknown.
+        assert_eq!(
+            tracker
+                .evaluate(&[reading("vgn-1", Some(18), ChargeState::Unknown, false)], &cfg)
+                .len(),
+            1
+        );
+        assert!(
+            tracker
+                .evaluate(&[reading("vgn-1", Some(15), ChargeState::Unknown, false)], &cfg)
+                .is_empty()
+        );
     }
 }

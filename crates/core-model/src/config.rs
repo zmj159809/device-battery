@@ -26,12 +26,19 @@ impl AppConfig {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                let link_to = ov
+                    .link_to
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != id.as_str())
+                    .map(ToOwned::to_owned);
                 (
                     id.clone(),
                     DeviceOverride {
                         alias,
                         hidden: ov.hidden,
                         sort_order: ov.sort_order,
+                        link_to,
                     },
                 )
             })
@@ -205,6 +212,7 @@ mod tests {
                 alias: Some("  主力鼠标  ".into()),
                 hidden: false,
                 sort_order: Some(1),
+                link_to: Some("  dev-main  ".into()),
             },
         );
         cfg.devices.insert(
@@ -213,6 +221,7 @@ mod tests {
                 alias: Some("   ".into()),
                 hidden: true,
                 sort_order: None,
+                link_to: Some("dev-2".into()),
             },
         );
 
@@ -220,6 +229,11 @@ mod tests {
         assert_eq!(sanitized.poll_interval_secs, 10);
         assert_eq!(sanitized.low_battery_threshold, 40);
         assert_eq!(sanitized.charge_guard_percent, 0);
+        assert_eq!(
+            sanitized.devices["dev-1"].link_to.as_deref(),
+            Some("dev-main")
+        );
+        assert_eq!(sanitized.devices["dev-2"].link_to, None);
         assert_eq!(
             sanitized.devices["dev-1"].alias.as_deref(),
             Some("主力鼠标")
@@ -292,6 +306,7 @@ mod tests {
                 alias: Some("  罗技 GPW  ".into()),
                 hidden: false,
                 sort_order: Some(-1),
+                link_to: Some("mouse-wired".into()),
             },
         );
 

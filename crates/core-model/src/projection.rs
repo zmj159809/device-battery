@@ -60,19 +60,105 @@ fn connection_label(connection: ConnectionKind) -> &'static str {
     }
 }
 
-/// Filters hidden devices, applies non-empty trimmed aliases, and sorts deterministically.
+fn canonical_device_id<'a>(
+    id: &'a str,
+    overrides: &'a BTreeMap<String, DeviceOverride>,
+) -> &'a str {
+    let mut current = id;
+    let mut visited = vec![id];
+    while let Some(target) = overrides
+        .get(current)
+        .and_then(|ov| ov.link_to.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(pos) = visited.iter().position(|&v| v == target) {
+            // Break cycles deterministically by picking the smallest ID in the cycle.
+            return visited[pos..].iter().copied().min().unwrap_or(current);
+        }
+        visited.push(target);
+        current = target;
+    }
+    current
+}
+
+fn link_priority(reading: &BatteryReading) -> (u8, u8, u8, u64) {
+    let live_rank = match (!reading.asleep, reading.percent.is_some()) {
+        (true, true) => 0,
+        (false, true) => 1,
+        (true, false) => 2,
+        (false, false) => 3,
+    };
+    let conn_rank = match reading.connection {
+        ConnectionKind::WiredUsb => 0,
+        ConnectionKind::Receiver24G => 1,
+        ConnectionKind::Bluetooth => 2,
+        ConnectionKind::Unknown => 3,
+    };
+    let charge_rank = match reading.charge_state {
+        ChargeState::Charging | ChargeState::Full | ChargeState::Discharging => 0,
+        ChargeState::Unknown => 1,
+    };
+    (
+        live_rank,
+        conn_rank,
+        charge_rank,
+        u64::MAX.saturating_sub(reading.confirmed_at_unix),
+    )
+}
+
+/// Resolves manual `DeviceOverride::link_to` mappings (e.g., linking Sony USB and Bluetooth
+/// entries), breaking cycles deterministically and merging duplicate entries by priority.
+pub fn apply_device_links(
+    readings: &[BatteryReading],
+    overrides: &BTreeMap<String, DeviceOverride>,
+) -> Vec<BatteryReading> {
+    if !overrides
+        .values()
+        .any(|ov| ov.link_to.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    {
+        return readings.to_vec();
+    }
+
+    let mut winners: BTreeMap<String, BatteryReading> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for reading in readings {
+        let canonical = canonical_device_id(&reading.device_id, overrides).to_string();
+        let mut candidate = reading.clone();
+        candidate.device_id = canonical.clone();
+        match winners.get_mut(&canonical) {
+            None => {
+                order.push(canonical.clone());
+                winners.insert(canonical, candidate);
+            }
+            Some(existing) => {
+                if link_priority(&candidate) < link_priority(existing) {
+                    *existing = candidate;
+                }
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|id| winners.remove(&id))
+        .collect()
+}
+
+/// Resolves manual links, filters hidden devices, applies non-empty trimmed aliases, and sorts deterministically.
 pub fn apply_device_overrides(
     readings: &[BatteryReading],
     overrides: &BTreeMap<String, DeviceOverride>,
 ) -> Vec<BatteryReading> {
-    let mut projected: Vec<(i32, BatteryReading)> = readings
-        .iter()
+    let linked = apply_device_links(readings, overrides);
+    let mut projected: Vec<(i32, BatteryReading)> = linked
+        .into_iter()
         .filter_map(|reading| {
             let ov = overrides.get(&reading.device_id);
             if ov.is_some_and(|o| o.hidden) {
                 return None;
             }
-            let mut item = reading.clone();
+            let mut item = reading;
             if let Some(alias) = ov
                 .and_then(|o| o.alias.as_deref())
                 .map(str::trim)
@@ -294,6 +380,7 @@ mod tests {
                 alias: None,
                 hidden: true,
                 sort_order: Some(-10),
+                link_to: None,
             },
         );
         overrides.insert(
@@ -302,6 +389,7 @@ mod tests {
                 alias: Some("  置顶设备  ".into()),
                 hidden: false,
                 sort_order: Some(-1),
+                link_to: None,
             },
         );
         overrides.insert(
@@ -310,6 +398,7 @@ mod tests {
                 alias: Some("   ".into()),
                 hidden: false,
                 sort_order: None,
+                link_to: None,
             },
         );
         overrides.insert(
@@ -318,6 +407,7 @@ mod tests {
                 alias: Some("主力键盘".into()),
                 hidden: false,
                 sort_order: Some(5),
+                link_to: None,
             },
         );
 
@@ -433,5 +523,66 @@ mod tests {
             let icons = plan_tray_icons(&readings, &cfg);
             assert_eq!(icons[0].low_battery, expected, "charge={charge:?} asleep={asleep}");
         }
+    }
+
+    #[test]
+    fn device_links_merge_usb_and_bt_and_break_cycles_deterministically() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "pad-bt".into(),
+            DeviceOverride {
+                link_to: Some("pad-usb".into()),
+                ..Default::default()
+            },
+        );
+        overrides.insert(
+            "pad-usb".into(),
+            DeviceOverride {
+                alias: Some("主力 DualSense".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut bt = sample("pad-bt", "Sony BT", DeviceKind::Gamepad, Some(70), ChargeState::Discharging, false);
+        bt.connection = ConnectionKind::Bluetooth;
+        let mut usb = sample("pad-usb", "Sony USB", DeviceKind::Gamepad, Some(75), ChargeState::Charging, false);
+        usb.connection = ConnectionKind::WiredUsb;
+
+        // Both connected: WiredUsb wins under canonical ID.
+        let both = apply_device_overrides(&[bt.clone(), usb.clone()], &overrides);
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].device_id, "pad-usb");
+        assert_eq!(both[0].display_name, "主力 DualSense");
+        assert_eq!(both[0].connection, ConnectionKind::WiredUsb);
+        assert_eq!(both[0].percent, Some(75));
+
+        // Only BT connected: still mapped to canonical USB ID and alias.
+        let bt_only = apply_device_overrides(std::slice::from_ref(&bt), &overrides);
+        assert_eq!(bt_only.len(), 1);
+        assert_eq!(bt_only[0].device_id, "pad-usb");
+        assert_eq!(bt_only[0].display_name, "主力 DualSense");
+        assert_eq!(bt_only[0].connection, ConnectionKind::Bluetooth);
+
+        // USB asleep, BT live: live BT reading wins under canonical USB ID.
+        let mut usb_asleep = usb;
+        usb_asleep.asleep = true;
+        let fallback = apply_device_links(&[usb_asleep, bt.clone()], &overrides);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].device_id, "pad-usb");
+        assert_eq!(fallback[0].percent, Some(70));
+        assert!(!fallback[0].asleep);
+
+        // Cycle A <-> B breaks deterministically to the smallest ID ("a").
+        let mut cycle = BTreeMap::new();
+        cycle.insert("a".into(), DeviceOverride { link_to: Some("b".into()), ..Default::default() });
+        cycle.insert("b".into(), DeviceOverride { link_to: Some("a".into()), ..Default::default() });
+        let a = sample("a", "A", DeviceKind::Gamepad, Some(50), ChargeState::Unknown, false);
+        let b = sample("b", "B", DeviceKind::Gamepad, Some(60), ChargeState::Discharging, false);
+        let merged = apply_device_links(&[b, a], &cycle);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].device_id, "a");
+        assert_eq!(merged[0].percent, Some(60));
+        // Idempotent when applied again.
+        assert_eq!(apply_device_links(&merged, &cycle), merged);
     }
 }

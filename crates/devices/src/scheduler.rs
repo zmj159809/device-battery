@@ -278,6 +278,83 @@ mod tests {
     }
 
     #[test]
+    fn multi_device_lifecycle_preserves_sleep_and_dedups_alerts() {
+        use core_model::{AlertTracker, AppConfig, HistoryStore};
+
+        let make = |id: &str, name: &str, kind, conn, percent, charge_state, asleep, ts| {
+            BatteryReading {
+                device_id: id.into(),
+                display_name: name.into(),
+                kind,
+                connection: conn,
+                percent,
+                charge_state,
+                voltage_mv: None,
+                asleep,
+                vendor_id: None,
+                product_id: None,
+                provider: "lifecycle".into(),
+                confirmed_at_unix: ts,
+            }
+        };
+
+        let vgn_id = "vgn-1";
+        let hx_id = "hx-1";
+        let atk_id = "atk-1";
+
+        let steps = vec![
+            // Poll 1: all three live; HyperX hits ChargeGuard, ATK hits LowBattery, VGN at 90% Unknown must NOT trigger ChargeGuard.
+            vec![
+                make(vgn_id, "VGN", DeviceKind::Keyboard, ConnectionKind::Receiver24G, Some(90), ChargeState::Unknown, false, 100),
+                make(hx_id, "HyperX", DeviceKind::Headset, ConnectionKind::Receiver24G, Some(82), ChargeState::Charging, false, 100),
+                make(atk_id, "ATK", DeviceKind::Mouse, ConnectionKind::Receiver24G, Some(20), ChargeState::Discharging, false, 100),
+            ],
+            // Poll 2: VGN sleeps, HyperX reports Unknown charge state, ATK stays low.
+            vec![
+                make(vgn_id, "VGN", DeviceKind::Keyboard, ConnectionKind::Receiver24G, None, ChargeState::Unknown, true, 0),
+                make(hx_id, "HyperX", DeviceKind::Headset, ConnectionKind::Receiver24G, Some(82), ChargeState::Unknown, false, 200),
+                make(atk_id, "ATK", DeviceKind::Mouse, ConnectionKind::Receiver24G, Some(19), ChargeState::Discharging, false, 200),
+            ],
+            // Poll 3: VGN wakes at 88% Unknown, HyperX reports Charging again (must not duplicate alert), ATK removed.
+            vec![
+                make(vgn_id, "VGN", DeviceKind::Keyboard, ConnectionKind::Receiver24G, Some(88), ChargeState::Unknown, false, 300),
+                make(hx_id, "HyperX", DeviceKind::Headset, ConnectionKind::Receiver24G, Some(83), ChargeState::Charging, false, 300),
+            ],
+        ];
+
+        let mut scheduler = BatteryScheduler::new(vec![Box::new(ScriptedProvider { steps, idx: 0 })]);
+        let mut alerts = AlertTracker::new();
+        let mut history = HistoryStore::new();
+        let cfg = AppConfig {
+            low_battery_threshold: 20,
+            charge_guard_percent: 80,
+            ..AppConfig::default()
+        };
+
+        let p1 = scheduler.poll_once();
+        assert_eq!(p1.len(), 3);
+        assert_eq!(alerts.evaluate(&p1, &cfg).len(), 2);
+        assert_eq!(history.record_readings(&p1, 100, 60).len(), 3);
+
+        let p2 = scheduler.poll_once();
+        let vgn_sleep = p2.iter().find(|r| r.device_id == vgn_id).unwrap();
+        assert!(vgn_sleep.asleep);
+        assert_eq!((vgn_sleep.percent, vgn_sleep.confirmed_at_unix), (Some(90), 100));
+        assert!(alerts.evaluate(&p2, &cfg).is_empty());
+        // Asleep VGN must not record a new history sample.
+        assert_eq!(history.record_readings(&p2, 200, 60).len(), 2);
+
+        let p3 = scheduler.poll_once();
+        assert_eq!(p3.len(), 2);
+        let vgn_wake = p3.iter().find(|r| r.device_id == vgn_id).unwrap();
+        assert!(!vgn_wake.asleep);
+        assert_eq!((vgn_wake.percent, vgn_wake.confirmed_at_unix), (Some(88), 300));
+        // HyperX transitioning Charging -> Unknown -> Charging must not re-fire ChargeGuard.
+        assert!(alerts.evaluate(&p3, &cfg).is_empty());
+        assert_eq!(history.record_readings(&p3, 300, 60).len(), 2);
+    }
+
+    #[test]
     fn shrinking_interval_wakes_waiter_immediately_when_elapsed() {
         let control = SchedulerControl::new();
         control.set_interval(Duration::from_secs(300));

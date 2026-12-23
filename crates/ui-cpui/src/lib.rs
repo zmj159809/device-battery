@@ -2213,6 +2213,7 @@ mod tests {
                 alias: Some("主力鼠标".into()),
                 hidden: false,
                 sort_order: Some(1),
+                link_to: None,
             },
         );
         cfg.devices.insert(
@@ -2221,6 +2222,7 @@ mod tests {
                 alias: None,
                 hidden: true,
                 sort_order: None,
+                link_to: None,
             },
         );
 
