@@ -10,7 +10,7 @@ use core_model::{
 use cpui::{
     Align, App, AppControl, Appearance, Bitmap, Color, ColorStop, CursorIcon, FillRule, Font,
     GradientShape, IconName, Key, LineCap, LineJoin, Monitor, Options, Path, Rect, Scrollbar,
-    Sizing, StrokeStyle, Theme, Ui, Window, accesskit::Role,
+    Sizing, StrokeStyle, Theme, Ui, Window,
 };
 pub use cpui::Waker;
 use std::collections::{BTreeMap, BTreeSet};
@@ -881,7 +881,10 @@ impl BatteryUiApp {
                             asleep,
                             low_threshold,
                         );
-                        let status_label = status.unwrap_or("放电中");
+                        let status_label = status.unwrap_or(match charge {
+                            ChargeState::Discharging => "放电中",
+                            _ => "状态未知",
+                        });
                         ui.row().items_center().gap(5).children(|ui| {
                             ui.canvas(6, 6).pointer_events_none().paint(move |p| {
                                 p.rounded(Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
@@ -1263,7 +1266,7 @@ impl BatteryUiApp {
                         } else {
                             theme.surface
                         };
-                        let (preview_resp, card_resp) = ui
+                        let (radio_changed, card_resp) = ui
                             .column()
                             .w_fill()
                             .p(4)
@@ -1274,33 +1277,21 @@ impl BatteryUiApp {
                             .rounded(theme.radius)
                             .hover(|s| s.border(border_w, hover_border))
                             .children_with_response(|ui| {
-                                let preview = ui
-                                    .canvas(Sizing::FILL, 44)
-                                    .focusable()
-                                    .keys(&[Key::Enter, Key::Space])
+                                ui.canvas(Sizing::FILL, 44)
+                                    .pointer_events_none()
                                     .rounded(theme.radius_sm)
-                                    .aria_role(Role::RadioButton)
-                                    .aria_label(format!("{label}皮肤：{desc}"))
                                     .paint(move |p| {
                                         skins::paint_skin_preview(p, skin, is_dark, layout);
                                     });
-                                let text = ui.text(label).text_sm();
-                                if selected {
-                                    text.font_semibold().text_color(theme.foreground);
-                                } else {
-                                    text.muted();
-                                }
-                                preview
+                                ui.radio(&mut self.config.skin, skin, label)
+                                    .aria_label(format!("{label}皮肤：{desc}"))
+                                    .changed()
                             });
-                        if card_resp.hovered() || preview_resp.hovered() {
+                        if card_resp.hovered() {
                             ui.set_cursor(CursorIcon::Pointer);
                         }
                         ui.tooltip(&card_resp, format!("{label} — {desc}"));
-                        let activated = card_resp.clicked()
-                            || preview_resp.clicked()
-                            || ui.key_pressed_on(&preview_resp, Key::Enter)
-                            || ui.key_pressed_on(&preview_resp, Key::Space);
-                        if activated && self.config.skin != skin {
+                        if radio_changed || (card_resp.clicked() && !selected) {
                             self.config.skin = skin;
                             *save_immediate = true;
                         }
@@ -2403,6 +2394,50 @@ mod tests {
                     contrast(series, theme.surface) >= 4.5,
                     "{name} chart {kind:?}/surface"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ring_distinguishes_unknown_from_discharging() {
+        let mut ctx = Context::new(macos_light_theme());
+        let mut target = Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 1.0).unwrap();
+        let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
+        app.config.layout = PopupLayout::Ring;
+        app.config.skin = PopupSkin::Gauge;
+        for (state, expected) in [
+            (ChargeState::Unknown, "状态未知"),
+            (ChargeState::Discharging, "放电中"),
+        ] {
+            app.readings[0].charge_state = state;
+            ctx.frame(&mut target, &mut app);
+            let tree = ctx.accessibility();
+            assert!(tree.nodes.iter().any(|(_, n)| n.value() == Some(expected)));
+        }
+    }
+
+    #[test]
+    fn skin_radios_expose_selection() {
+        use cpui::accesskit::{Role, Toggled};
+
+        let mut ctx = Context::new(macos_light_theme());
+        let mut target = Offscreen::new_transparent(560.0, 640.0, 1.0).unwrap();
+        let settings = BatteryUiApp::settings_window();
+        ctx.set_windows(settings, &[Window::MAIN, settings]);
+        let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
+        for active in PopupSkin::ALL {
+            app.config.skin = active;
+            ctx.frame(&mut target, &mut app);
+            let tree = ctx.accessibility();
+            for (skin, label, desc) in skins::SKIN_OPTIONS {
+                let name = format!("{label}皮肤：{desc}");
+                let (_, radio) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(name.as_str()))
+                    .expect("missing skin radio");
+                assert_eq!(radio.role(), Role::RadioButton);
+                assert_eq!(radio.toggled(), Some(Toggled::from(skin == active)));
             }
         }
     }
