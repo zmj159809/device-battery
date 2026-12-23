@@ -1,6 +1,7 @@
 pub mod aula_keyboard;
 pub mod aula_sonix;
 pub mod logitech_hidpp;
+mod peripheral_hid;
 pub mod scheduler;
 pub mod std_hid_battery;
 pub mod win_bluetooth;
@@ -13,13 +14,21 @@ pub trait BatteryProvider: Send + Sync {
     fn poll(&mut self) -> Vec<BatteryReading>;
 }
 
-/// Build the default lean provider stack prioritizing Logitech HID++, AULA `3554:FA09`,
-/// extended AULA Sonix/HFD families, standard HID battery, and native Windows Bluetooth PnP.
+pub fn redact_identifier(raw: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("id:{hash:016x}")
+}
+
 pub fn default_providers() -> Vec<Box<dyn BatteryProvider>> {
     vec![
         Box::new(logitech_hidpp::LogitechHidppProvider::new()),
         Box::new(aula_keyboard::AulaKeyboardProvider::new()),
         Box::new(aula_sonix::AulaSonixProvider::new()),
+        Box::new(peripheral_hid::PeripheralHid),
         Box::new(std_hid_battery::StdHidBatteryProvider::new()),
         Box::new(win_bluetooth::WinBluetoothProvider::new()),
     ]

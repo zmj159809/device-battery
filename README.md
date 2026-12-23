@@ -8,6 +8,8 @@
   - 罗技 HID++ 无线鼠标/键盘
   - 狼蛛 / BY 共享 `3554:FA09` 2.4G 无线键盘（含通用型号充电状态校验解析）
   - 狼蛛 Sonix / HFD 扩展协议族
+  - 新增协议（待实机复验）：ATK A9 Air+ 鼠标 `373B:1278`、HyperX Cloud Alpha Wireless 耳机 `03F0:098D`、VGN 2.4G 键盘 `320F:5088`（同 ID 的其他型号不保证兼容）
+  - Sony DualSense、DualSense Edge、DualShock 4（待实机复验）：只读 USB / 蓝牙完整输入报告，按电量档位估算百分比，不主动切换手柄模式
   - 标准 HID Battery Usage 页面
   - Windows 原生蓝牙 PnP 电量读取
 - **系统托盘常驻**：

@@ -30,3 +30,21 @@ pub enum HidCoreError {
         source: windows_core::Error,
     },
 }
+
+impl HidCoreError {
+    pub fn is_transient_io(&self) -> bool {
+        use windows::Win32::Foundation::{
+            ERROR_BUSY, ERROR_OPERATION_ABORTED, ERROR_RETRY, ERROR_SEM_TIMEOUT, ERROR_TIMEOUT,
+        };
+
+        let Self::IoFailed { op, source } = self else {
+            return false;
+        };
+        let code = source.code();
+        // CancelIoEx can turn a write deadline into ERROR_OPERATION_ABORTED.
+        (*op == "WriteFile(timeout)" && code == ERROR_OPERATION_ABORTED.to_hresult())
+            || [ERROR_TIMEOUT, ERROR_SEM_TIMEOUT, ERROR_BUSY, ERROR_RETRY]
+                .iter()
+                .any(|err| code == err.to_hresult())
+    }
+}

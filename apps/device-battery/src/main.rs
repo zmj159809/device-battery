@@ -6,7 +6,7 @@ use core_model::{
     append_history_samples, apply_device_overrides, default_config_path, default_history_path,
     load_config_or_default, load_history_from, plan_tray_icons, save_config_to, save_history_to,
 };
-use devices::default_providers;
+use devices::{default_providers, redact_identifier};
 use devices::scheduler::{BatteryScheduler, SchedulerControl};
 use hid_core::bluetooth::discover_bluetooth_pnp;
 use hid_core::hotplug::HotplugWatcher;
@@ -24,6 +24,9 @@ use win_shell::{
 
 const INTERESTING_VIDS: &[u16] = &[
     0x046D, // Logitech
+    0x373B, // ATK
+    0x03F0, // HP / HyperX
+    0x054C, // Sony
     0x0C45, // Sonix / AULA HFD
     0x05AC, // Shared Apple/Sonix 2.4G keyboards (AULA F99/F108/F98...)
     0x3554, // CompX / BY shared 2.4G (AULA / MCHOSE / VGN)
@@ -252,15 +255,6 @@ fn run_poll(json_mode: bool) {
     let mut scheduler = BatteryScheduler::new(default_providers());
     let readings = scheduler.poll_once();
     print_readings(&readings, json_mode);
-}
-
-fn redact_identifier(raw: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in raw.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("id:{hash:016x}")
 }
 
 fn run_diagnose(out_path: Option<&str>) {

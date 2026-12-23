@@ -7,4 +7,6 @@ license.workspace = true
 [dependencies]
 core-model.workspace = true
 hid-core.workspace = true
+getrandom = "0.4"
+crc32fast = "1.4"
 thiserror.workspace = true
