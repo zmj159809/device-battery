@@ -11,6 +11,22 @@ const MIN_POLL_INTERVAL_SECS: u64 = 10;
 const MAX_POLL_INTERVAL_SECS: u64 = 3600;
 const MIN_LOW_BATTERY_THRESHOLD: u8 = 5;
 const MAX_LOW_BATTERY_THRESHOLD: u8 = 40;
+/// Minimum allowed popup width in logical pixels.
+pub const MIN_POPUP_WIDTH: u32 = 240;
+/// Maximum allowed popup width in logical pixels.
+pub const MAX_POPUP_WIDTH: u32 = 1280;
+/// Minimum allowed popup height in logical pixels.
+pub const MIN_POPUP_HEIGHT: u32 = 160;
+/// Maximum allowed popup height in logical pixels.
+pub const MAX_POPUP_HEIGHT: u32 = 960;
+/// Minimum configurable auto-expand row cap for popup layouts.
+pub const MIN_POPUP_MAX_ROWS: u8 = 1;
+/// Maximum configurable auto-expand row cap for popup layouts.
+pub const MAX_POPUP_MAX_ROWS: u8 = 6;
+/// Default maximum auto-expanding rows for Ring layout.
+pub const DEFAULT_RING_MAX_ROWS: u8 = 2;
+/// Default maximum auto-expanding rows for Bar layout.
+pub const DEFAULT_BAR_MAX_ROWS: u8 = 4;
 
 impl AppConfig {
     /// Returns a copy with numeric bounds clamped, `charge_guard_percent` snapped
@@ -60,6 +76,18 @@ impl AppConfig {
                 .low_battery_threshold
                 .clamp(MIN_LOW_BATTERY_THRESHOLD, MAX_LOW_BATTERY_THRESHOLD),
             charge_guard_percent: sanitize_charge_guard(self.charge_guard_percent),
+            popup_width: self
+                .popup_width
+                .map(|w| w.clamp(MIN_POPUP_WIDTH, MAX_POPUP_WIDTH)),
+            popup_height: self
+                .popup_height
+                .map(|h| h.clamp(MIN_POPUP_HEIGHT, MAX_POPUP_HEIGHT)),
+            ring_max_rows: self
+                .ring_max_rows
+                .clamp(MIN_POPUP_MAX_ROWS, MAX_POPUP_MAX_ROWS),
+            bar_max_rows: self
+                .bar_max_rows
+                .clamp(MIN_POPUP_MAX_ROWS, MAX_POPUP_MAX_ROWS),
             launch_at_startup: self.launch_at_startup,
             language: self.language.clone(),
             devices,
@@ -204,6 +232,8 @@ mod tests {
             poll_interval_secs: 1,
             low_battery_threshold: 99,
             charge_guard_percent: 79,
+            ring_max_rows: 0,
+            bar_max_rows: 99,
             ..AppConfig::default()
         };
         cfg.devices.insert(
@@ -229,6 +259,8 @@ mod tests {
         assert_eq!(sanitized.poll_interval_secs, 10);
         assert_eq!(sanitized.low_battery_threshold, 40);
         assert_eq!(sanitized.charge_guard_percent, 0);
+        assert_eq!(sanitized.ring_max_rows, MIN_POPUP_MAX_ROWS);
+        assert_eq!(sanitized.bar_max_rows, MAX_POPUP_MAX_ROWS);
         assert_eq!(
             sanitized.devices["dev-1"].link_to.as_deref(),
             Some("dev-main")
@@ -296,6 +328,10 @@ mod tests {
             history_interval_secs: 120,
             low_battery_threshold: 15,
             charge_guard_percent: 84,
+            popup_width: Some(520),
+            popup_height: Some(340),
+            ring_max_rows: 3,
+            bar_max_rows: 5,
             launch_at_startup: true,
             language: "zh-CN".into(),
             devices: Default::default(),
@@ -322,6 +358,10 @@ mod tests {
         assert_eq!(loaded.poll_interval_secs, 10);
         assert_eq!(loaded.history_interval_secs, 120);
         assert_eq!(loaded.charge_guard_percent, 85);
+        assert_eq!(loaded.popup_width, Some(520));
+        assert_eq!(loaded.popup_height, Some(340));
+        assert_eq!(loaded.ring_max_rows, 3);
+        assert_eq!(loaded.bar_max_rows, 5);
         assert!(loaded.launch_at_startup);
         assert_eq!(loaded.devices["mouse-1"].alias.as_deref(), Some("罗技 GPW"));
 
@@ -377,5 +417,9 @@ low_battery_threshold = 20
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert_eq!(loaded.layout, PopupLayout::Bar);
         assert_eq!(loaded.skin, PopupSkin::Classic);
+        assert_eq!(loaded.popup_width, None);
+        assert_eq!(loaded.popup_height, None);
+        assert_eq!(loaded.ring_max_rows, DEFAULT_RING_MAX_ROWS);
+        assert_eq!(loaded.bar_max_rows, DEFAULT_BAR_MAX_ROWS);
     }
 }

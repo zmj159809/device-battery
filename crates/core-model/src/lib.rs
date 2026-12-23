@@ -8,7 +8,11 @@ pub mod history;
 pub mod projection;
 
 pub use alerts::{AlertTracker, BatteryAlert, BatteryAlertKind};
-pub use config::{default_config_path, load_config_from, load_config_or_default, save_config_to};
+pub use config::{
+    DEFAULT_BAR_MAX_ROWS, DEFAULT_RING_MAX_ROWS, MAX_POPUP_HEIGHT, MAX_POPUP_MAX_ROWS,
+    MAX_POPUP_WIDTH, MIN_POPUP_HEIGHT, MIN_POPUP_MAX_ROWS, MIN_POPUP_WIDTH, default_config_path,
+    load_config_from, load_config_or_default, save_config_to,
+};
 pub use history::{
     HISTORY_RETENTION_SECS, HistorySample, HistoryStore, MAX_HISTORY_INTERVAL_SECS,
     MAX_HISTORY_SAMPLES, MIN_HISTORY_INTERVAL_SECS, append_history_samples, default_history_path,
@@ -180,6 +184,18 @@ pub struct AppConfig {
     /// Optional battery-health charge limit reminder: 0 (off), 80, 85, or 90.
     #[serde(default)]
     pub charge_guard_percent: u8,
+    /// Optional manually resized popup width in logical pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_width: Option<u32>,
+    /// Optional manually resized popup height in logical pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_height: Option<u32>,
+    /// Maximum auto-expanding card rows in Ring layout before vertical scrolling kicks in.
+    #[serde(default = "default_ring_max_rows")]
+    pub ring_max_rows: u8,
+    /// Maximum auto-expanding card rows in Bar layout before vertical scrolling kicks in.
+    #[serde(default = "default_bar_max_rows")]
+    pub bar_max_rows: u8,
     #[serde(default)]
     pub launch_at_startup: bool,
     #[serde(default = "default_language")]
@@ -204,6 +220,14 @@ fn default_low_battery_threshold() -> u8 {
     20
 }
 
+fn default_ring_max_rows() -> u8 {
+    DEFAULT_RING_MAX_ROWS
+}
+
+fn default_bar_max_rows() -> u8 {
+    DEFAULT_BAR_MAX_ROWS
+}
+
 fn default_language() -> String {
     "zh-CN".to_string()
 }
@@ -220,6 +244,10 @@ impl Default for AppConfig {
             history_interval_secs: default_history_interval_secs(),
             low_battery_threshold: default_low_battery_threshold(),
             charge_guard_percent: 0,
+            popup_width: None,
+            popup_height: None,
+            ring_max_rows: DEFAULT_RING_MAX_ROWS,
+            bar_max_rows: DEFAULT_BAR_MAX_ROWS,
             launch_at_startup: false,
             language: default_language(),
             devices: std::collections::BTreeMap::new(),

@@ -4,14 +4,17 @@ mod skins;
 
 use core_model::{
     AppConfig, BatteryReading, ChargeState, ConnectionKind, DeviceKind, HistorySample,
-    MAX_HISTORY_SAMPLES, PopupLayout, PopupSkin, REPO_URL, ThemeMode, TrayCommand, TrayIconStyle,
-    apply_device_overrides, default_config_path, default_history_path,
+    MAX_HISTORY_SAMPLES, MAX_POPUP_HEIGHT, MAX_POPUP_MAX_ROWS, MAX_POPUP_WIDTH, MIN_POPUP_HEIGHT,
+    MIN_POPUP_MAX_ROWS, MIN_POPUP_WIDTH, PopupLayout, PopupSkin, REPO_URL, ThemeMode, TrayCommand,
+    TrayIconStyle, apply_device_overrides, default_config_path, default_history_path,
 };
 use cpui::{
     Align, App, AppControl, Appearance, Bitmap, Color, ColorStop, CursorIcon, FillRule, Font,
     GradientShape, IconName, Key, LineCap, LineJoin, Monitor, Options, Path, Rect, Scrollbar,
     Sizing, StrokeStyle, Theme, Ui, Window,
 };
+#[cfg(test)]
+use cpui::ScrollMetrics;
 pub use cpui::Waker;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -23,9 +26,147 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 const POPUP_WIDTH: f32 = 384.0;
 const POPUP_RING_HEIGHT: f32 = 296.0;
+const POPUP_PADDING: f32 = 16.0;
+const POPUP_HEADER_CHROME: f32 = 76.0;
+const POPUP_RING_ROW_HEIGHT: f32 = 192.0;
+const POPUP_BAR_CHROME: f32 = 72.0;
+const POPUP_BAR_CARD_BASE_HEIGHT: f32 = 76.0;
+const CARD_GAP: f32 = 10.0;
+const RING_CARD_MIN_WIDTH: f32 = 148.0;
+const BAR_CARD_MIN_WIDTH: f32 = 280.0;
+const POPUP_MIN_WIDTH: f32 = MIN_POPUP_WIDTH as f32;
+const POPUP_MAX_WIDTH: f32 = MAX_POPUP_WIDTH as f32;
+const POPUP_MIN_HEIGHT: f32 = MIN_POPUP_HEIGHT as f32;
+const POPUP_MAX_HEIGHT: f32 = MAX_POPUP_HEIGHT as f32;
+const POPUP_SIZE_EPSILON: f32 = 2.0;
+const POPUP_HEIGHT_LOCK_EPSILON: f32 = 6.0;
+const MAX_PENDING_PROGRAMMATIC_SIZES: usize = 8;
 const POPUP_MARGIN: f32 = 8.0;
 const AUTO_HIDE_TOGGLE_GUARD: Duration = Duration::from_millis(250);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(220);
+const DEVICE_ENTER_DURATION: Duration = Duration::from_millis(260);
+const DEVICE_EXIT_DURATION: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransitionKind {
+    Entering,
+    Exiting,
+}
+
+#[derive(Clone, Debug)]
+struct CardTransition {
+    reading: BatteryReading,
+    kind: TransitionKind,
+    started_at: Instant,
+    duration: Duration,
+    exit_index: usize,
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn ease_in_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * x
+}
+
+fn inverse_ease_out_cubic(value: f32) -> f32 {
+    1.0 - (1.0 - value.clamp(0.0, 1.0)).cbrt()
+}
+
+fn inverse_ease_in_cubic(value: f32) -> f32 {
+    value.clamp(0.0, 1.0).cbrt()
+}
+
+impl CardTransition {
+    fn raw_t(&self, now: Instant) -> f32 {
+        let total = self.duration.as_secs_f32();
+        if total <= f32::EPSILON {
+            return 1.0;
+        }
+        (now.saturating_duration_since(self.started_at).as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        let t = self.raw_t(now);
+        match self.kind {
+            TransitionKind::Entering => ease_out_cubic(t),
+            TransitionKind::Exiting => 1.0 - ease_in_cubic(t),
+        }
+    }
+
+    fn is_done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= self.duration
+    }
+}
+
+struct DisplayCard<'a> {
+    reading: &'a BatteryReading,
+    progress: f32,
+}
+
+fn grid_columns_for(win_w: f32, count: usize, min_card_w: f32) -> u32 {
+    if count <= 1 {
+        return 1;
+    }
+    let inner_w = (win_w - POPUP_PADDING * 2.0).max(0.0);
+    let max_cols = (((inner_w + CARD_GAP) / (min_card_w + CARD_GAP)).floor() as usize).max(1);
+    count.min(max_cols).max(1) as u32
+}
+
+fn ring_grid_columns(win_w: f32, count: usize) -> u32 {
+    grid_columns_for(win_w, count, RING_CARD_MIN_WIDTH)
+}
+
+fn bar_grid_columns(win_w: f32, count: usize) -> u32 {
+    grid_columns_for(win_w, count, BAR_CARD_MIN_WIDTH)
+}
+
+fn bar_indicator_height(skin: PopupSkin) -> u32 {
+    match skin {
+        PopupSkin::Classic => 10,
+        PopupSkin::Gauge => 16,
+        PopupSkin::Matrix | PopupSkin::Telemetry | PopupSkin::Soft => 14,
+    }
+}
+
+fn size_differs(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).abs() > POPUP_SIZE_EPSILON || (a.1 - b.1).abs() > POPUP_SIZE_EPSILON
+}
+
+fn clamp_popup_size(w: f32, h: f32) -> (f32, f32) {
+    (
+        w.clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH),
+        h.clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT),
+    )
+}
+
+fn with_card_transition(
+    ui: &mut Ui<'_>,
+    fixed_width: Option<f32>,
+    progress: f32,
+    body: impl FnOnce(&mut Ui<'_>),
+) {
+    if progress >= 0.999 {
+        body(ui);
+        return;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    let scale = 0.94 + 0.06 * p;
+    let offset_y = (1.0 - p) * 8.0;
+    let mut wrap = ui.column();
+    if let Some(w) = fixed_width {
+        wrap = wrap.w(w);
+    } else {
+        wrap = wrap.w_fill();
+    }
+    wrap.opacity(p)
+        .scale(scale)
+        .translate(0.0, offset_y)
+        .children(body);
+}
 
 const APPEARANCE_OPTIONS: [(ThemeMode, &str); 3] = [
     (ThemeMode::System, "跟随系统"),
@@ -36,6 +177,21 @@ const APPEARANCE_OPTIONS: [(ThemeMode, &str); 3] = [
 const LAYOUT_OPTIONS: [(PopupLayout, &str); 2] = [
     (PopupLayout::Ring, "环形"),
     (PopupLayout::Bar, "电量条"),
+];
+
+const RING_MAX_ROWS_OPTIONS: [(u8, &str); 4] = [
+    (1, "1 行"),
+    (2, "2 行（默认）"),
+    (3, "3 行"),
+    (4, "4 行"),
+];
+
+const BAR_MAX_ROWS_OPTIONS: [(u8, &str); 5] = [
+    (2, "2 行"),
+    (3, "3 行"),
+    (4, "4 行（默认）"),
+    (5, "5 行"),
+    (6, "6 行"),
 ];
 
 const TRAY_STYLE_OPTIONS: [(TrayIconStyle, &str); 3] = [
@@ -160,9 +316,14 @@ pub struct BatteryUiApp {
     pending_anchor: Option<(i32, i32)>,
     auto_hide_armed: bool,
     last_auto_hide_at: Option<Instant>,
-    last_popup_height: Option<f32>,
+    last_popup_size: Option<(f32, f32)>,
+    observed_window_size: Option<(f32, f32)>,
+    pending_programmatic_sizes: Vec<(f32, f32)>,
+    #[cfg(test)]
+    last_scroll_metrics: std::cell::Cell<Option<ScrollMetrics>>,
     config_dirty: bool,
     config_save_at: Option<Instant>,
+    card_transitions: BTreeMap<String, CardTransition>,
     opaque_window: bool,
     quitting: bool,
 }
@@ -368,9 +529,14 @@ impl BatteryUiApp {
             pending_anchor: None,
             auto_hide_armed: false,
             last_auto_hide_at: None,
-            last_popup_height: None,
+            last_popup_size: None,
+            observed_window_size: None,
+            pending_programmatic_sizes: Vec::new(),
+            #[cfg(test)]
+            last_scroll_metrics: std::cell::Cell::new(None),
             config_dirty: false,
             config_save_at: None,
+            card_transitions: BTreeMap::new(),
             opaque_window: false,
             quitting: false,
         }
@@ -429,7 +595,130 @@ impl BatteryUiApp {
     }
 
     fn recompute_visible(&mut self) {
-        self.readings = apply_device_overrides(&self.raw_readings, &self.config.devices);
+        let now = Instant::now();
+        let prev = std::mem::take(&mut self.readings);
+        let next = apply_device_overrides(&self.raw_readings, &self.config.devices);
+
+        let prev_ids: BTreeSet<&str> = prev.iter().map(|r| r.device_id.as_str()).collect();
+        let next_ids: BTreeSet<&str> = next.iter().map(|r| r.device_id.as_str()).collect();
+
+        // Start enter animations for newly appeared devices (reversing any active exit smoothly).
+        for reading in &next {
+            let id = &reading.device_id;
+            if let Some(existing) = self.card_transitions.get_mut(id) {
+                if existing.kind == TransitionKind::Exiting {
+                    let current = existing.progress(now);
+                    let elapsed = DEVICE_ENTER_DURATION.mul_f32(inverse_ease_out_cubic(current));
+                    existing.kind = TransitionKind::Entering;
+                    existing.duration = DEVICE_ENTER_DURATION;
+                    existing.started_at = now.checked_sub(elapsed).unwrap_or(now);
+                }
+                existing.reading = reading.clone();
+            } else if !prev_ids.contains(id.as_str()) {
+                self.card_transitions.insert(
+                    id.clone(),
+                    CardTransition {
+                        reading: reading.clone(),
+                        kind: TransitionKind::Entering,
+                        started_at: now,
+                        duration: DEVICE_ENTER_DURATION,
+                        exit_index: 0,
+                    },
+                );
+            }
+        }
+
+        // Start exit animations for removed devices (reversing any active enter smoothly).
+        for (idx, reading) in prev.into_iter().enumerate() {
+            if next_ids.contains(reading.device_id.as_str()) {
+                continue;
+            }
+            if let Some(existing) = self.card_transitions.get_mut(&reading.device_id) {
+                if existing.kind == TransitionKind::Entering {
+                    let current = existing.progress(now);
+                    let elapsed =
+                        DEVICE_EXIT_DURATION.mul_f32(inverse_ease_in_cubic(1.0 - current));
+                    existing.kind = TransitionKind::Exiting;
+                    existing.duration = DEVICE_EXIT_DURATION;
+                    existing.started_at = now.checked_sub(elapsed).unwrap_or(now);
+                }
+                existing.reading = reading;
+                existing.exit_index = idx;
+            } else {
+                self.card_transitions.insert(
+                    reading.device_id.clone(),
+                    CardTransition {
+                        reading,
+                        kind: TransitionKind::Exiting,
+                        started_at: now,
+                        duration: DEVICE_EXIT_DURATION,
+                        exit_index: idx,
+                    },
+                );
+            }
+        }
+
+        self.readings = next;
+    }
+
+    fn advance_card_transitions(&mut self, ui: &mut Ui<'_>, now: Instant) {
+        if self.card_transitions.is_empty() {
+            return;
+        }
+        let motion_on = ui.theme().motion > 0.0
+            && ui.theme().motion_enabled(cpui::MotionEffect::Popup);
+        if !motion_on {
+            self.card_transitions.clear();
+            return;
+        }
+        self.card_transitions.retain(|_, tr| !tr.is_done(now));
+        if !self.card_transitions.is_empty() {
+            ui.request_repaint();
+        }
+    }
+
+    fn display_cards(&self, now: Instant) -> Vec<DisplayCard<'_>> {
+        let mut cards: Vec<DisplayCard<'_>> = self
+            .readings
+            .iter()
+            .map(|reading| {
+                let progress = self
+                    .card_transitions
+                    .get(&reading.device_id)
+                    .filter(|tr| tr.kind == TransitionKind::Entering)
+                    .map(|tr| tr.progress(now))
+                    .unwrap_or(1.0);
+                DisplayCard { reading, progress }
+            })
+            .collect();
+
+        let mut exiting: Vec<&CardTransition> = self
+            .card_transitions
+            .values()
+            .filter(|tr| tr.kind == TransitionKind::Exiting)
+            .collect();
+        exiting.sort_by_key(|tr| (tr.exit_index, tr.reading.device_id.as_str()));
+
+        for tr in exiting {
+            let pos = tr.exit_index.min(cards.len());
+            cards.insert(
+                pos,
+                DisplayCard {
+                    reading: &tr.reading,
+                    progress: tr.progress(now),
+                },
+            );
+        }
+        cards
+    }
+
+    fn visible_and_exiting_count(&self) -> usize {
+        self.readings.len()
+            + self
+                .card_transitions
+                .values()
+                .filter(|tr| tr.kind == TransitionKind::Exiting)
+                .count()
     }
 
     fn arm_layered_settle(&mut self) {
@@ -455,6 +744,11 @@ impl BatteryUiApp {
         }
     }
 
+    fn mark_popup_size_dirty(&mut self) {
+        self.config_dirty = true;
+        self.config_save_at = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+    }
+
     fn flush_config(&mut self) {
         self.config_save_at = None;
         if !self.config_dirty {
@@ -468,11 +762,13 @@ impl BatteryUiApp {
     }
 
     fn popup_options(&self) -> Options {
-        let h = self.desired_popup_height();
+        let (w, h) = self.desired_popup_size(POPUP_MAX_HEIGHT);
         let mut opts = with_app_icon(
             Options::new("设备电量")
-                .size(POPUP_WIDTH, h)
-                .resizable(false)
+                .size(w, h)
+                .min_size(POPUP_MIN_WIDTH, POPUP_MIN_HEIGHT)
+                .max_size(POPUP_MAX_WIDTH, POPUP_MAX_HEIGHT)
+                .resizable(true)
                 .focused(true),
         );
         if self.mode == RunMode::Tray {
@@ -502,17 +798,211 @@ impl BatteryUiApp {
         )
     }
 
-    fn desired_popup_height(&self) -> f32 {
-        if self.readings.is_empty() {
+    fn auto_popup_height_for(&self, count: usize, width: f32, max_auto_h: f32) -> f32 {
+        if count == 0 {
             return 172.0;
         }
+        let ceiling = max_auto_h.clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT);
         match self.config.layout {
-            PopupLayout::Ring => POPUP_RING_HEIGHT,
+            PopupLayout::Ring => {
+                let cols = ring_grid_columns(width, count) as usize;
+                let max_rows = usize::from(
+                    self.config
+                        .ring_max_rows
+                        .clamp(MIN_POPUP_MAX_ROWS, MAX_POPUP_MAX_ROWS),
+                );
+                let rows = count.div_ceil(cols).min(max_rows);
+                if rows <= 1 {
+                    POPUP_RING_HEIGHT.min(ceiling)
+                } else {
+                    (POPUP_HEADER_CHROME
+                        + rows as f32 * POPUP_RING_ROW_HEIGHT
+                        + (rows - 1) as f32 * CARD_GAP)
+                        .clamp(POPUP_RING_HEIGHT.min(ceiling), ceiling)
+                }
+            }
             PopupLayout::Bar => {
-                let rows = self.readings.len().min(4) as f32;
-                (82.0 + rows * 92.0).clamp(172.0, 460.0)
+                let cols = bar_grid_columns(width, count) as usize;
+                let max_rows = usize::from(
+                    self.config
+                        .bar_max_rows
+                        .clamp(MIN_POPUP_MAX_ROWS, MAX_POPUP_MAX_ROWS),
+                );
+                let rows = count.div_ceil(cols).min(max_rows);
+                let card_h = POPUP_BAR_CARD_BASE_HEIGHT + bar_indicator_height(self.config.skin) as f32;
+                let gaps = rows.saturating_sub(1) as f32 * CARD_GAP;
+                (POPUP_BAR_CHROME + rows as f32 * card_h + gaps)
+                    .clamp(172.0_f32.min(ceiling), ceiling)
             }
         }
+    }
+
+    fn desired_popup_size_for(&self, count: usize, max_auto_h: f32) -> (f32, f32) {
+        let w = self
+            .config
+            .popup_width
+            .map(|v| v as f32)
+            .unwrap_or(POPUP_WIDTH)
+            .clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH);
+        let auto_h = self.auto_popup_height_for(count, w, max_auto_h);
+        let h = self
+            .config
+            .popup_height
+            .map(|v| v as f32)
+            .unwrap_or(auto_h)
+            .clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT);
+        (w, h)
+    }
+
+    fn desired_popup_size(&self, max_auto_h: f32) -> (f32, f32) {
+        self.desired_popup_size_for(self.visible_and_exiting_count(), max_auto_h)
+    }
+
+    #[cfg(test)]
+    fn desired_popup_height_for(&self, count: usize) -> f32 {
+        self.desired_popup_size_for(count, POPUP_MAX_HEIGHT).1
+    }
+
+    #[cfg(test)]
+    fn desired_popup_height(&self) -> f32 {
+        self.desired_popup_size(POPUP_MAX_HEIGHT).1
+    }
+
+    fn push_pending_programmatic_size(&mut self, target: (f32, f32)) {
+        if self
+            .pending_programmatic_sizes
+            .last()
+            .is_some_and(|prev| !size_differs(*prev, target))
+        {
+            return;
+        }
+        if self.pending_programmatic_sizes.len() >= MAX_PENDING_PROGRAMMATIC_SIZES {
+            self.pending_programmatic_sizes.remove(0);
+        }
+        self.pending_programmatic_sizes.push(target);
+    }
+
+    fn consume_matching_pending_size(&mut self, actual: (f32, f32)) -> bool {
+        if let Some(idx) = self
+            .pending_programmatic_sizes
+            .iter()
+            .rposition(|target| !size_differs(actual, *target))
+        {
+            // Drop this matched target and any older superseded programmatic targets.
+            self.pending_programmatic_sizes.drain(..=idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_popup_window_size(&mut self, ui: &mut Ui<'_>) -> (f32, f32) {
+        let raw_actual = ui.window_size();
+        let actual_valid = raw_actual.0 > 1.0 && raw_actual.1 > 1.0;
+
+        if let Some((ax, ay)) = self.pending_anchor.take() {
+            let monitors = ui.monitors();
+            let max_auto_h =
+                max_auto_height_for_monitors(None, Some((ax, ay)), raw_actual, monitors);
+            let desired = self.desired_popup_size(max_auto_h);
+            let (x, y) = compute_popup_position(ax, ay, desired.0, desired.1, monitors);
+            self.last_popup_size = Some(desired);
+            self.push_pending_programmatic_size(desired);
+            if actual_valid {
+                self.observed_window_size = Some(raw_actual);
+            }
+            ui.set_window_position(x, y);
+            ui.set_window_size(desired.0, desired.1);
+            return desired;
+        }
+
+        // First detect whether the OS window size changed due to a manual user drag-resize
+        // (ignoring expected programmatic resizes, stale intermediate programmatic targets,
+        // and stationary offscreen targets).
+        if actual_valid {
+            if self.consume_matching_pending_size(raw_actual) {
+                self.observed_window_size = Some(raw_actual);
+            } else if let Some(prev_obs) = self.observed_window_size {
+                if size_differs(raw_actual, prev_obs) {
+                    let user_dragged = self
+                        .last_popup_size
+                        .is_none_or(|last| size_differs(raw_actual, last));
+                    let width_delta = (raw_actual.0 - prev_obs.0).abs();
+                    let height_delta = (raw_actual.1 - prev_obs.1).abs();
+                    let width_changed = width_delta > POPUP_SIZE_EPSILON;
+                    // Require a larger height delta before locking an auto-height popup so slight
+                    // vertical jitter while dragging width or rounding borders never locks height.
+                    let height_threshold = if self.config.popup_height.is_some() {
+                        POPUP_SIZE_EPSILON
+                    } else {
+                        POPUP_HEIGHT_LOCK_EPSILON
+                    };
+                    let height_changed = height_delta > height_threshold;
+                    self.observed_window_size = Some(raw_actual);
+                    if user_dragged && (width_changed || height_changed) {
+                        self.pending_programmatic_sizes.clear();
+                        let clamped = clamp_popup_size(raw_actual.0, raw_actual.1);
+                        self.last_popup_size = Some(clamped);
+                        let mut dirty = false;
+                        if width_changed {
+                            let new_w = clamped.0.round() as u32;
+                            if self.config.popup_width != Some(new_w) {
+                                self.config.popup_width = Some(new_w);
+                                dirty = true;
+                            }
+                        }
+                        if height_changed {
+                            let new_h = clamped.1.round() as u32;
+                            if self.config.popup_height != Some(new_h) {
+                                self.config.popup_height = Some(new_h);
+                                dirty = true;
+                            }
+                        }
+                        if dirty {
+                            self.mark_popup_size_dirty();
+                        }
+                        return clamped;
+                    }
+                }
+            } else {
+                self.observed_window_size = Some(raw_actual);
+            }
+        }
+
+        let max_auto_h = if self.config.popup_height.is_none() {
+            let monitors = ui.monitors();
+            max_auto_height_for_monitors(ui.window_position(), None, raw_actual, monitors)
+        } else {
+            POPUP_MAX_HEIGHT
+        };
+        let desired = self.desired_popup_size(max_auto_h);
+
+        if self.last_popup_size.is_none_or(|last| size_differs(last, desired)) {
+            let prev = self.last_popup_size;
+            self.last_popup_size = Some(desired);
+            self.push_pending_programmatic_size(desired);
+            if let Some(old) = prev
+                && (desired.1 - old.1).abs() > 0.5
+                && let Some((cur_x, cur_y)) = ui.window_position()
+            {
+                let monitors = ui.monitors();
+                let (new_x, new_y) = compute_bottom_anchored_position(
+                    cur_x, cur_y, old.1, desired.0, desired.1, monitors,
+                );
+                // Move before growing (and shrink before moving) so the bottom edge never dips
+                // behind the taskbar for even a single intermediate frame.
+                if desired.1 > old.1 {
+                    ui.set_window_position(new_x, new_y);
+                    ui.set_window_size(desired.0, desired.1);
+                } else {
+                    ui.set_window_size(desired.0, desired.1);
+                    ui.set_window_position(new_x, new_y);
+                }
+            } else {
+                ui.set_window_size(desired.0, desired.1);
+            }
+        }
+        desired
     }
 
     fn to_appearance(mode: ThemeMode) -> Appearance {
@@ -634,6 +1124,7 @@ impl BatteryUiApp {
                             PopupLayout::Ring => PopupLayout::Bar,
                             PopupLayout::Bar => PopupLayout::Ring,
                         };
+                        self.config.popup_height = None;
                         self.mark_config_dirty(true);
                     }
                     TrayCommand::OpenSettings => {
@@ -681,17 +1172,12 @@ impl BatteryUiApp {
             }
         }
 
-        let desired_h = self.desired_popup_height();
-        if self.last_popup_height != Some(desired_h) {
-            self.last_popup_height = Some(desired_h);
-            ui.set_window_size(POPUP_WIDTH, desired_h);
-        }
+        let now = Instant::now();
+        self.advance_card_transitions(ui, now);
 
-        if let Some((ax, ay)) = self.pending_anchor.take() {
-            let monitors = ui.monitors();
-            let (x, y) = compute_popup_position(ax, ay, POPUP_WIDTH, desired_h, monitors);
-            ui.set_window_position(x, y);
-        }
+        let desired = self.sync_popup_window_size(ui);
+        let raw_win_w = ui.window_size().0;
+        let layout_win_w = if raw_win_w > 1.0 { raw_win_w } else { desired.0 };
 
         if self.mode == RunMode::Tray {
             let focused = ui.window_focused();
@@ -740,6 +1226,17 @@ impl BatteryUiApp {
                     {
                         self.emit(UiAction::RefreshNow);
                     }
+                    if self.config.popup_height.is_some()
+                        && ui
+                            .button("自动高度")
+                            .tooltip("当前已锁定高度，点击恢复随设备自动扩展")
+                            .small()
+                            .ghost()
+                            .clicked()
+                    {
+                        self.config.popup_height = None;
+                        self.mark_config_dirty(true);
+                    }
                     let next_layout_label = match self.config.layout {
                         PopupLayout::Ring => "条形",
                         PopupLayout::Bar => "环形",
@@ -749,6 +1246,7 @@ impl BatteryUiApp {
                             PopupLayout::Ring => PopupLayout::Bar,
                             PopupLayout::Bar => PopupLayout::Ring,
                         };
+                        self.config.popup_height = None;
                         self.mark_config_dirty(true);
                     }
                     if ui
@@ -781,7 +1279,8 @@ impl BatteryUiApp {
                 });
 
             // Device cards
-            if self.readings.is_empty() {
+            let cards = self.display_cards(now);
+            if cards.is_empty() {
                 skin_card_shell(ui, skin, palette, None, 16.0, 8.0, false, |ui| {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         ui.text("未检测到可见无线外设")
@@ -794,40 +1293,69 @@ impl BatteryUiApp {
                 });
             } else {
                 match self.config.layout {
-                    PopupLayout::Ring => self.render_ring_cards(ui, palette),
-                    PopupLayout::Bar => self.render_bar_cards(ui, palette),
+                    PopupLayout::Ring => {
+                        self.render_ring_cards(ui, &cards, layout_win_w, palette);
+                    }
+                    PopupLayout::Bar => {
+                        self.render_bar_cards(ui, &cards, layout_win_w, palette);
+                    }
                 }
+            }
+
+            // Subtle corner resize grip cue for borderless transparent popups.
+            if !self.opaque_window {
+                let grip_color = palette.muted_fg.alpha(0.45);
+                ui.column()
+                    .absolute()
+                    .bottom(5)
+                    .right(5)
+                    .children(|ui| {
+                        ui.canvas(10, 10).pointer_events_none().paint(move |p| {
+                            p.line((2.5, 9.0), (9.0, 2.5), 1.2, grip_color);
+                            p.line((6.0, 9.0), (9.0, 6.0), 1.2, grip_color);
+                        });
+                    });
             }
         });
     }
 
-    fn render_ring_cards(&self, ui: &mut Ui<'_>, palette: skins::SkinPalette) {
-        let needs_scroll = self.readings.len() > 2;
-        if needs_scroll {
-            ui.scroll()
-                .w_fill()
-                .fill()
-                .scrollbar(Scrollbar::Auto)
-                .children(|ui| {
-                    ui.row().gap(10).children(|ui| {
-                        for dev in &self.readings {
-                            self.render_single_ring_card(ui, dev, true, palette);
-                        }
-                    });
+    fn render_ring_cards(
+        &self,
+        ui: &mut Ui<'_>,
+        cards: &[DisplayCard<'_>],
+        win_w: f32,
+        palette: skins::SkinPalette,
+    ) {
+        let cols = ring_grid_columns(win_w, cards.len());
+        let (_, scroll_resp) = ui
+            .scroll()
+            .w_fill()
+            .fill()
+            .scrollbar(Scrollbar::Auto)
+            .children_with_response(|ui| {
+                ui.grid_cols(cols).w_fill().gap(CARD_GAP).children(|ui| {
+                    for card in cards {
+                        self.render_single_ring_card(
+                            ui,
+                            card.reading,
+                            card.progress,
+                            false,
+                            palette,
+                        );
+                    }
                 });
-        } else {
-            ui.row().w_fill().gap(10).children(|ui| {
-                for dev in &self.readings {
-                    self.render_single_ring_card(ui, dev, false, palette);
-                }
             });
-        }
+        #[cfg(test)]
+        self.last_scroll_metrics
+            .set(ui.scroll_metrics(&scroll_resp));
+        let _ = scroll_resp;
     }
 
     fn render_single_ring_card(
         &self,
         ui: &mut Ui<'_>,
         dev: &BatteryReading,
+        progress: f32,
         fixed_width: bool,
         palette: skins::SkinPalette,
     ) {
@@ -835,16 +1363,10 @@ impl BatteryUiApp {
         let settled = self.layered_settled;
         let skin = self.config.skin;
         let ring_size = if skin == PopupSkin::Classic { 76 } else { 84 };
+        let width = fixed_width.then_some(166.0);
         ui.key(&dev.device_id, |ui| {
-            skin_card_shell(
-                ui,
-                skin,
-                palette,
-                fixed_width.then_some(166.0),
-                12.0,
-                6.0,
-                true,
-                |ui| {
+            with_card_transition(ui, width, progress, |ui| {
+                skin_card_shell(ui, skin, palette, width, 12.0, 6.0, true, |ui| {
                     let pct = dev.percent;
                     let charge = dev.charge_state;
                     let asleep = dev.asleep;
@@ -874,13 +1396,8 @@ impl BatteryUiApp {
                     if skin == PopupSkin::Classic {
                         ui.heading(pct_text).text_color(palette.fg);
                     } else {
-                        let (dot_color, _) = skins::battery_gradient(
-                            &palette,
-                            pct,
-                            charge,
-                            asleep,
-                            low_threshold,
-                        );
+                        let (dot_color, _) =
+                            skins::battery_gradient(&palette, pct, charge, asleep, low_threshold);
                         let status_label = status.unwrap_or(match charge {
                             ChargeState::Discharging => "放电中",
                             _ => "状态未知",
@@ -915,92 +1432,106 @@ impl BatteryUiApp {
                         .tabular_nums(true)
                         .text_color(palette.muted_fg)
                         .truncate();
-                },
-            );
+                });
+            });
         });
     }
 
-    fn render_bar_cards(&self, ui: &mut Ui<'_>, palette: skins::SkinPalette) {
+    fn render_bar_cards(
+        &self,
+        ui: &mut Ui<'_>,
+        cards: &[DisplayCard<'_>],
+        win_w: f32,
+        palette: skins::SkinPalette,
+    ) {
         let low_threshold = self.config.low_battery_threshold;
         let settled = self.layered_settled;
         let skin = self.config.skin;
-        let bar_h = match skin {
-            PopupSkin::Classic => 10,
-            PopupSkin::Gauge => 16,
-            PopupSkin::Matrix | PopupSkin::Telemetry | PopupSkin::Soft => 14,
-        };
-        ui.scroll()
+        let cols = bar_grid_columns(win_w, cards.len());
+        let bar_h = bar_indicator_height(skin);
+        let (_, scroll_resp) = ui
+            .scroll()
             .w_fill()
             .fill()
             .scrollbar(Scrollbar::Auto)
-            .children(|ui| {
-                ui.column().w_fill().gap(8).children(|ui| {
-                    for dev in &self.readings {
+            .children_with_response(|ui| {
+                ui.grid_cols(cols).w_fill().gap(CARD_GAP).children(|ui| {
+                    for card in cards {
+                        let dev = card.reading;
                         ui.key(&dev.device_id, |ui| {
-                            skin_card_shell(ui, skin, palette, None, 12.0, 6.0, false, |ui| {
-                                ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                    ui.heading(&dev.display_name).text_color(palette.fg);
-                                    ui.spacer();
-                                    let pct_text = match (
-                                        dev.percent,
-                                        Self::state_suffix(dev, low_threshold),
-                                    ) {
-                                        (Some(v), Some(state)) => format!("{v}% {state}"),
-                                        (Some(v), None) => format!("{v}%"),
-                                        (None, Some(state)) => format!("-- {state}"),
-                                        (None, None) => "--".to_string(),
-                                    };
-                                    ui.text(pct_text)
-                                        .mono()
-                                        .tabular_nums(true)
-                                        .text_color(palette.fg);
-                                });
-
-                                let pct = dev.percent;
-                                let charge = dev.charge_state;
-                                let asleep = dev.asleep;
-                                let bar_aria = format!(
-                                    "{} {}",
-                                    dev.display_name,
-                                    pct.map(|v| format!("{v}%"))
-                                        .unwrap_or_else(|| "未知".into())
-                                );
-                                ui.canvas(Sizing::FILL, bar_h)
-                                    .aria_label(bar_aria)
-                                    .paint(move |p| {
-                                        skins::paint_bar_indicator(
-                                            p,
-                                            skin,
-                                            &palette,
-                                            pct,
-                                            charge,
-                                            asleep,
-                                            low_threshold,
-                                            settled,
-                                        );
+                            with_card_transition(ui, None, card.progress, |ui| {
+                                skin_card_shell(ui, skin, palette, None, 12.0, 6.0, false, |ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.heading(&dev.display_name)
+                                            .text_color(palette.fg)
+                                            .truncate();
+                                        ui.spacer();
+                                        let pct_text = match (
+                                            dev.percent,
+                                            Self::state_suffix(dev, low_threshold),
+                                        ) {
+                                            (Some(v), Some(state)) => format!("{v}% {state}"),
+                                            (Some(v), None) => format!("{v}%"),
+                                            (None, Some(state)) => format!("-- {state}"),
+                                            (None, None) => "--".to_string(),
+                                        };
+                                        ui.text(pct_text)
+                                            .mono()
+                                            .tabular_nums(true)
+                                            .text_color(palette.fg);
                                     });
 
-                                let meta = match dev.voltage_mv {
-                                    Some(mv) => format!(
-                                        "{} / {} / {mv}mV",
-                                        Self::kind_label(dev.kind),
-                                        Self::conn_label(dev.connection)
-                                    ),
-                                    None => format!(
-                                        "{} / {}",
-                                        Self::kind_label(dev.kind),
-                                        Self::conn_label(dev.connection)
-                                    ),
-                                };
-                                ui.text(meta)
-                                    .text_sm()
-                                    .tabular_nums(true)
-                                    .text_color(palette.muted_fg);
+                                    let pct = dev.percent;
+                                    let charge = dev.charge_state;
+                                    let asleep = dev.asleep;
+                                    let bar_aria = format!(
+                                        "{} {}",
+                                        dev.display_name,
+                                        pct.map(|v| format!("{v}%"))
+                                            .unwrap_or_else(|| "未知".into())
+                                    );
+                                    ui.canvas(Sizing::FILL, bar_h)
+                                        .aria_label(bar_aria)
+                                        .paint(move |p| {
+                                            skins::paint_bar_indicator(
+                                                p,
+                                                skin,
+                                                &palette,
+                                                pct,
+                                                charge,
+                                                asleep,
+                                                low_threshold,
+                                                settled,
+                                            );
+                                        });
+
+                                    let meta = match dev.voltage_mv {
+                                        Some(mv) => format!(
+                                            "{} / {} / {mv}mV",
+                                            Self::kind_label(dev.kind),
+                                            Self::conn_label(dev.connection)
+                                        ),
+                                        None => format!(
+                                            "{} / {}",
+                                            Self::kind_label(dev.kind),
+                                            Self::conn_label(dev.connection)
+                                        ),
+                                    };
+                                    ui.text(meta)
+                                        .text_sm()
+                                        .tabular_nums(true)
+                                        .text_color(palette.muted_fg)
+                                        .truncate();
+                                });
                             });
                         });
                     }
                 });
             });
+        #[cfg(test)]
+        self.last_scroll_metrics
+            .set(ui.scroll_metrics(&scroll_resp));
+        let _ = scroll_resp;
     }
 
     fn collect_settings_device_ids(&self) -> Vec<(String, String)> {
@@ -1209,9 +1740,40 @@ impl BatteryUiApp {
                             }
                         });
                     if changed {
+                        self.config.popup_height = None;
                         *save_immediate = true;
                     }
                 });
+                ui.field("环形行数").children(|ui| {
+                    if ui
+                        .select(&mut self.config.ring_max_rows, &RING_MAX_ROWS_OPTIONS)
+                        .changed()
+                    {
+                        self.config.popup_height = None;
+                        *save_immediate = true;
+                    }
+                });
+                ui.field("条形行数").children(|ui| {
+                    if ui
+                        .select(&mut self.config.bar_max_rows, &BAR_MAX_ROWS_OPTIONS)
+                        .changed()
+                    {
+                        self.config.popup_height = None;
+                        *save_immediate = true;
+                    }
+                });
+                if self.config.popup_height.is_some() {
+                    ui.field("面板高度").children(|ui| {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("已手动锁定高度").text_sm().muted();
+                            ui.spacer();
+                            if ui.button("恢复自动高度").small().clicked() {
+                                self.config.popup_height = None;
+                                *save_immediate = true;
+                            }
+                        });
+                    });
+                }
                 ui.field("托盘样式").children(|ui| {
                     if ui
                         .select(&mut self.config.tray_style, &TRAY_STYLE_OPTIONS)
@@ -2040,6 +2602,90 @@ pub fn compute_popup_position(
     (x, y)
 }
 
+fn clamp_bottom_anchored_to_work_area(
+    cur_x: f32,
+    cur_y: f32,
+    old_h: f32,
+    popup_w: f32,
+    new_h: f32,
+    work: Rect,
+) -> (f32, f32) {
+    let raw_y = cur_y + old_h - new_h;
+    let min_x = work.x + POPUP_MARGIN;
+    let max_x = (work.right() - popup_w - POPUP_MARGIN).max(min_x);
+    let min_y = work.y + POPUP_MARGIN;
+    let max_y = (work.bottom() - new_h - POPUP_MARGIN).max(min_y);
+    (cur_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+}
+
+/// Keep the popup's bottom edge anchored when height changes (growing upward / shrinking downward)
+/// while clamping the resulting frame inside the current monitor's work area.
+pub fn compute_bottom_anchored_position(
+    cur_x: f32,
+    cur_y: f32,
+    old_h: f32,
+    popup_w: f32,
+    new_h: f32,
+    monitors: &[Monitor],
+) -> (f32, f32) {
+    if monitors.is_empty() {
+        return (cur_x, (cur_y + old_h - new_h).max(POPUP_MARGIN));
+    }
+
+    let center_x = cur_x + popup_w * 0.5;
+    let center_y = cur_y + old_h * 0.5;
+    let monitor = monitors
+        .iter()
+        .find(|m| {
+            center_x >= m.bounds.x
+                && center_x < m.bounds.x + m.bounds.w
+                && center_y >= m.bounds.y
+                && center_y < m.bounds.y + m.bounds.h
+        })
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .unwrap_or(&monitors[0]);
+
+    clamp_bottom_anchored_to_work_area(cur_x, cur_y, old_h, popup_w, new_h, monitor.work_area)
+}
+
+fn max_auto_height_for_monitors(
+    cur_pos: Option<(f32, f32)>,
+    anchor_px: Option<(i32, i32)>,
+    cur_size: (f32, f32),
+    monitors: &[Monitor],
+) -> f32 {
+    if monitors.is_empty() {
+        return POPUP_MAX_HEIGHT;
+    }
+    let monitor = if let Some((ax, ay)) = anchor_px {
+        monitors.iter().find(|m| {
+            let s = m.scale.max(0.5);
+            let px_x = m.bounds.x * s;
+            let px_y = m.bounds.y * s;
+            let px_w = m.bounds.w * s;
+            let px_h = m.bounds.h * s;
+            let ax = ax as f32;
+            let ay = ay as f32;
+            ax >= px_x && ax < px_x + px_w && ay >= px_y && ay < px_y + px_h
+        })
+    } else if let Some((cur_x, cur_y)) = cur_pos {
+        let cx = cur_x + cur_size.0 * 0.5;
+        let cy = cur_y + cur_size.1 * 0.5;
+        monitors.iter().find(|m| {
+            cx >= m.bounds.x
+                && cx < m.bounds.x + m.bounds.w
+                && cy >= m.bounds.y
+                && cy < m.bounds.y + m.bounds.h
+        })
+    } else {
+        None
+    }
+    .or_else(|| monitors.iter().find(|m| m.primary))
+    .unwrap_or(&monitors[0]);
+
+    (monitor.work_area.h - POPUP_MARGIN * 2.0).clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT)
+}
+
 /// Launch the interactive P0/P2 CPUI popup + settings demo window.
 pub fn run_demo(
     readings: Vec<BatteryReading>,
@@ -2047,10 +2693,14 @@ pub fn run_demo(
     config: AppConfig,
     opaque: bool,
 ) -> Result<(), cpui::Error> {
+    let app = BatteryUiApp::new_live(readings, config, opaque).with_history(initial_history);
+    let (initial_w, initial_h) = app.desired_popup_size(POPUP_MAX_HEIGHT);
     let mut options = with_app_icon(
         Options::new("设备电量")
-            .size(POPUP_WIDTH, POPUP_RING_HEIGHT)
-            .resizable(false)
+            .size(initial_w, initial_h)
+            .min_size(POPUP_MIN_WIDTH, POPUP_MIN_HEIGHT)
+            .max_size(POPUP_MAX_WIDTH, POPUP_MAX_HEIGHT)
+            .resizable(true)
             .centered()
             .focused(true)
             .themes(macos_light_theme(), macos_dark_theme()),
@@ -2063,10 +2713,7 @@ pub fn run_demo(
             .transparent(true)
             .always_on_top(true);
     }
-    cpui::run(
-        options,
-        BatteryUiApp::new_live(readings, config, opaque).with_history(initial_history),
-    )
+    cpui::run(options, app)
 }
 
 /// Launch the daily-usable background tray CPUI application.
@@ -2205,6 +2852,79 @@ mod tests {
     }
 
     #[test]
+    fn device_add_and_remove_transitions_animate_and_return_to_idle() {
+        let mut target = Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 1.0)
+            .expect("transparent offscreen target should initialize");
+        let mut ctx = Context::new(Theme::dark());
+        let initial = sample_readings();
+        let mut app = BatteryUiApp::new(initial.clone(), AppConfig::default());
+        app.config.layout = PopupLayout::Bar;
+
+        // Initial render has no transitions and stays idle on the next frame.
+        assert!(app.card_transitions.is_empty());
+        let _ = ctx.frame(&mut target, &mut app);
+        let idle = ctx.frame(&mut target, &mut app);
+        assert_eq!(idle.damaged, 0.0);
+        assert!(!idle.repaint);
+
+        // Adding a Bluetooth headset starts an Entering transition and requests repaint.
+        let mut with_bt = initial.clone();
+        with_bt.push(BatteryReading {
+            device_id: "bt-qcy-t11".into(),
+            display_name: "QCY-T11".into(),
+            kind: DeviceKind::Headset,
+            connection: ConnectionKind::Bluetooth,
+            percent: Some(100),
+            charge_state: ChargeState::Unknown,
+            voltage_mv: None,
+            asleep: false,
+            vendor_id: Some(0x005D),
+            product_id: Some(0x223B),
+            provider: "win_bluetooth_pnp".into(),
+            confirmed_at_unix: 200,
+        });
+        app.apply_readings(with_bt.clone());
+        assert_eq!(app.readings.len(), 3);
+        assert_eq!(
+            app.card_transitions.get("bt-qcy-t11").map(|t| t.kind),
+            Some(TransitionKind::Entering)
+        );
+        let enter_frame = ctx.frame(&mut target, &mut app);
+        assert!(enter_frame.drawn && enter_frame.damaged > 0.0);
+        assert!(enter_frame.repaint, "enter animation must keep repainting while active");
+
+        // Completing the enter duration clears transitions and returns to zero-redraw idle.
+        if let Some(tr) = app.card_transitions.get_mut("bt-qcy-t11") {
+            tr.started_at = Instant::now() - DEVICE_ENTER_DURATION - Duration::from_millis(5);
+        }
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(app.card_transitions.is_empty());
+        let post_enter = ctx.frame(&mut target, &mut app);
+        assert_eq!(post_enter.damaged, 0.0);
+        assert!(!post_enter.repaint);
+
+        // Removing the headset starts an Exiting transition while preserving popup height.
+        let h_three = app.desired_popup_height_for(3);
+        app.apply_readings(initial);
+        assert_eq!(app.readings.len(), 2);
+        assert_eq!(
+            app.card_transitions.get("bt-qcy-t11").map(|t| t.kind),
+            Some(TransitionKind::Exiting)
+        );
+        assert_eq!(app.visible_and_exiting_count(), 3);
+        assert_eq!(app.desired_popup_height(), h_three);
+        let exit_frame = ctx.frame(&mut target, &mut app);
+        assert!(exit_frame.repaint, "exit animation must repaint until finished");
+
+        // Re-adding during exit reverses smoothly back to Entering.
+        app.apply_readings(with_bt);
+        assert_eq!(
+            app.card_transitions.get("bt-qcy-t11").map(|t| t.kind),
+            Some(TransitionKind::Entering)
+        );
+    }
+
+    #[test]
     fn apply_readings_respects_alias_and_hidden_overrides() {
         let mut cfg = AppConfig::default();
         cfg.devices.insert(
@@ -2252,6 +2972,39 @@ mod tests {
         let mut app = BatteryUiApp::new(vec![], AppConfig::default());
         let out = ctx.frame(&mut target, &mut app);
         assert!(out.drawn);
+    }
+
+    #[test]
+    fn bottom_anchored_position_keeps_bottom_edge_and_clamps_to_work_area() {
+        let work = Rect::new(0.0, 0.0, 1920.0, 1032.0);
+        let old_h = 266.0;
+        let cur_x = 1520.0;
+        let cur_y = work.bottom() - POPUP_MARGIN - old_h;
+        let original_bottom = cur_y + old_h;
+
+        // Adding a device grows upward; bottom edge stays pinned above the taskbar.
+        let new_h_grow = 358.0;
+        let (gx, gy) =
+            clamp_bottom_anchored_to_work_area(cur_x, cur_y, old_h, POPUP_WIDTH, new_h_grow, work);
+        assert_eq!(gx, cur_x);
+        assert!((gy + new_h_grow - original_bottom).abs() < 0.01);
+        assert!(gy < cur_y);
+
+        // Removing a device shrinks downward; bottom edge still stays pinned.
+        let new_h_shrink = 174.0;
+        let (_, sy) =
+            clamp_bottom_anchored_to_work_area(gx, gy, new_h_grow, POPUP_WIDTH, new_h_shrink, work);
+        assert!((sy + new_h_shrink - original_bottom).abs() < 0.01);
+
+        // When near the top edge, clamp y inside work area instead of going off-screen.
+        let (_, clamped_y) =
+            clamp_bottom_anchored_to_work_area(cur_x, 20.0, 174.0, POPUP_WIDTH, 358.0, work);
+        assert_eq!(clamped_y, POPUP_MARGIN);
+
+        // Empty monitor list fallback still anchors bottom edge.
+        let (fx, fy) = compute_bottom_anchored_position(cur_x, cur_y, old_h, POPUP_WIDTH, new_h_grow, &[]);
+        assert_eq!(fx, cur_x);
+        assert!((fy + new_h_grow - original_bottom).abs() < 0.01);
     }
 
     #[test]
@@ -2442,6 +3195,371 @@ mod tests {
                 assert_eq!(radio.toggled(), Some(Toggled::from(skin == active)));
             }
         }
+    }
+
+    #[test]
+    fn ring_and_bar_grid_columns_adapt_to_width_and_count() {
+        assert_eq!(ring_grid_columns(384.0, 0), 1);
+        assert_eq!(ring_grid_columns(384.0, 1), 1);
+        assert_eq!(ring_grid_columns(384.0, 2), 2);
+        assert_eq!(ring_grid_columns(384.0, 3), 2);
+        assert_eq!(ring_grid_columns(384.0, 4), 2);
+        // Narrow popup stacks cards into one vertical column.
+        assert_eq!(ring_grid_columns(260.0, 3), 1);
+        // Wide popup fits all three ring cards in one row.
+        assert_eq!(ring_grid_columns(540.0, 3), 3);
+        assert_eq!(ring_grid_columns(540.0, 4), 3);
+        assert_eq!(ring_grid_columns(720.0, 4), 4);
+
+        assert_eq!(bar_grid_columns(384.0, 3), 1);
+        assert_eq!(bar_grid_columns(620.0, 1), 1);
+        assert_eq!(bar_grid_columns(620.0, 2), 2);
+        assert_eq!(bar_grid_columns(620.0, 3), 2);
+    }
+
+    #[test]
+    fn ring_layout_shows_all_three_devices_across_popup_widths() {
+        let mut readings = sample_readings();
+        readings.push(BatteryReading {
+            device_id: "bt-qcy-t11".into(),
+            display_name: "QCY-T11".into(),
+            kind: DeviceKind::Headset,
+            connection: ConnectionKind::Bluetooth,
+            percent: Some(95),
+            charge_state: ChargeState::Unknown,
+            voltage_mv: None,
+            asleep: false,
+            vendor_id: Some(0x005D),
+            product_id: Some(0x223B),
+            provider: "win_bluetooth_pnp".into(),
+            confirmed_at_unix: 1_766_300_000,
+        });
+
+        let expected_labels = [
+            "罗技无线鼠标 (046D:C547) 84%",
+            "狼蛛无线键盘 (3554:FA09) 62% 充电中",
+            "QCY-T11 95%",
+        ];
+
+        // Default 384px width: auto-height grows for 2 rows (2 + 1) so all 3 are visible.
+        let app_default = BatteryUiApp::new(readings.clone(), AppConfig::default());
+        let (dw, dh) = app_default.desired_popup_size(POPUP_MAX_HEIGHT);
+        assert_eq!(dw, POPUP_WIDTH);
+        assert!(dh > POPUP_RING_HEIGHT, "3 ring cards at 384px must grow height for 2 rows");
+
+        for skin in PopupSkin::ALL {
+            for (w, h, expect_same_row) in [
+                (dw, dh, false),
+                (540.0, POPUP_RING_HEIGHT, true),
+                (260.0, 660.0, false),
+            ] {
+                let mut target = Offscreen::new_transparent(w, h, 1.0).expect("offscreen target");
+                let mut ctx = Context::new(macos_dark_theme());
+                let mut app = BatteryUiApp::new(readings.clone(), AppConfig::default());
+                app.config.layout = PopupLayout::Ring;
+                app.config.skin = skin;
+
+                let out1 = ctx.frame(&mut target, &mut app);
+                assert!(out1.drawn && out1.damaged > 0.0);
+                let _ = ctx.frame(&mut target, &mut app);
+                let idle = ctx.frame(&mut target, &mut app);
+                assert_eq!(idle.damaged, 0.0, "skin={skin:?} w={w} h={h} idle frame must not redraw");
+                assert!(!idle.repaint, "skin={skin:?} w={w} h={h} idle frame must not repaint");
+
+                let tree = ctx.accessibility();
+                let mut bounds = Vec::new();
+                for label in expected_labels {
+                    let (_, node) = tree
+                        .nodes
+                        .iter()
+                        .find(|(_, n)| n.label() == Some(label))
+                        .unwrap_or_else(|| {
+                            panic!("skin={skin:?} w={w} h={h} missing ring device label: {label}")
+                        });
+                    let rect = node
+                        .bounds()
+                        .unwrap_or_else(|| {
+                            panic!("skin={skin:?} w={w} h={h} missing bounds for: {label}")
+                        });
+                    assert!(
+                        rect.x0 >= 0.0 && rect.x1 <= w as f64 + 1.0,
+                        "skin={skin:?} w={w} h={h} device {label} horizontally clipped: x={}..{}",
+                        rect.x0,
+                        rect.x1
+                    );
+                    assert!(
+                        rect.y0 >= 0.0 && rect.y1 <= h as f64 + 1.0,
+                        "skin={skin:?} w={w} h={h} device {label} vertically clipped: y={}..{}",
+                        rect.y0,
+                        rect.y1
+                    );
+                    bounds.push(rect);
+                }
+
+                if expect_same_row {
+                    assert!(
+                        (bounds[0].y0 - bounds[2].y0).abs() < 2.0,
+                        "skin={skin:?} wide 540px popup should place all 3 ring cards in one row: {bounds:?}"
+                    );
+                    assert!(
+                        bounds[2].x0 > bounds[1].x1,
+                        "skin={skin:?} 3rd card should sit to the right of 2nd card in wide mode: {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manual_resize_persists_size_and_ignores_programmatic_resize() {
+        let mut ctx = Context::new(macos_light_theme());
+        let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
+
+        // Frame 1 at initial default size (384 x 296).
+        let mut target_default =
+            Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 1.0).unwrap();
+        let _ = ctx.frame(&mut target_default, &mut app);
+        assert_eq!(app.config.popup_width, None);
+        assert_eq!(app.config.popup_height, None);
+
+        // Frame 2: same size clears pending programmatic marker without persisting override.
+        let _ = ctx.frame(&mut target_default, &mut app);
+        assert!(app.pending_programmatic_sizes.is_empty());
+        assert_eq!(app.config.popup_width, None);
+
+        // Frame 3: user drags window to 560 x 340 -> persisted and debounced save armed.
+        let mut target_resized = Offscreen::new_transparent(560.0, 340.0, 1.0).unwrap();
+        let _ = ctx.frame(&mut target_resized, &mut app);
+        assert_eq!(app.config.popup_width, Some(560));
+        assert_eq!(app.config.popup_height, Some(340));
+        assert!(app.config_dirty);
+        assert!(app.config_save_at.is_some());
+        assert_eq!(app.desired_popup_size(POPUP_MAX_HEIGHT), (560.0, 340.0));
+
+        // Resetting config clears manual override and returns to auto-size.
+        app.config.popup_width = None;
+        app.config.popup_height = None;
+        assert_eq!(
+            app.desired_popup_size(POPUP_MAX_HEIGHT),
+            (POPUP_WIDTH, POPUP_RING_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn width_only_manual_drag_keeps_auto_height_unlocked() {
+        let mut ctx = Context::new(macos_light_theme());
+        let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
+
+        let mut initial = Offscreen::new_transparent(POPUP_WIDTH, POPUP_RING_HEIGHT, 1.0).unwrap();
+        let _ = ctx.frame(&mut initial, &mut app);
+        let _ = ctx.frame(&mut initial, &mut app);
+        assert_eq!(app.config.popup_width, None);
+        assert_eq!(app.config.popup_height, None);
+
+        // User drags only the horizontal edge (384 -> 540, height stays 296).
+        let mut wider = Offscreen::new_transparent(540.0, POPUP_RING_HEIGHT, 1.0).unwrap();
+        let _ = ctx.frame(&mut wider, &mut app);
+        assert_eq!(app.config.popup_width, Some(540));
+        assert_eq!(app.config.popup_height, None);
+
+        // Small vertical jitter (<= 6px) while widening should still keep auto-height unlocked.
+        let mut wider_jitter =
+            Offscreen::new_transparent(580.0, POPUP_RING_HEIGHT + 4.0, 1.0).unwrap();
+        let _ = ctx.frame(&mut wider_jitter, &mut app);
+        assert_eq!(app.config.popup_width, Some(580));
+        assert_eq!(app.config.popup_height, None);
+    }
+
+    #[test]
+    fn programmatic_resize_sequence_does_not_lock_popup_height() {
+        let mut ctx = Context::new(macos_light_theme());
+        let cfg = AppConfig {
+            layout: PopupLayout::Bar,
+            bar_max_rows: 4,
+            ..AppConfig::default()
+        };
+        let mut readings = sample_readings();
+        let mut app = BatteryUiApp::new(readings.clone(), cfg);
+        let h2 = app.auto_popup_height_for(2, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        let h3 = app.auto_popup_height_for(3, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        let h4 = app.auto_popup_height_for(4, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+
+        let mut target_h2 = Offscreen::new_transparent(POPUP_WIDTH, h2, 1.0).unwrap();
+        let _ = ctx.frame(&mut target_h2, &mut app);
+        let _ = ctx.frame(&mut target_h2, &mut app);
+        assert_eq!(app.config.popup_height, None);
+
+        // Add device 3 -> programmatic request for h3 (OS has not replied yet).
+        readings.push(BatteryReading {
+            device_id: "dev-3".into(),
+            display_name: "Device 3".into(),
+            kind: DeviceKind::Headset,
+            connection: ConnectionKind::Bluetooth,
+            percent: Some(77),
+            charge_state: ChargeState::Discharging,
+            voltage_mv: None,
+            asleep: false,
+            vendor_id: None,
+            product_id: None,
+            provider: "test".into(),
+            confirmed_at_unix: 1_766_300_000,
+        });
+        app.apply_readings(readings.clone());
+        app.card_transitions.clear();
+        let _ = ctx.frame(&mut target_h2, &mut app);
+        assert_eq!(app.last_popup_size, Some((POPUP_WIDTH, h3)));
+
+        // Add device 4 before h3 arrives -> programmatic request for h4.
+        readings.push(BatteryReading {
+            device_id: "dev-4".into(),
+            display_name: "Device 4".into(),
+            kind: DeviceKind::Gamepad,
+            connection: ConnectionKind::Receiver24G,
+            percent: Some(55),
+            charge_state: ChargeState::Discharging,
+            voltage_mv: None,
+            asleep: false,
+            vendor_id: None,
+            product_id: None,
+            provider: "test".into(),
+            confirmed_at_unix: 1_766_300_000,
+        });
+        app.apply_readings(readings);
+        app.card_transitions.clear();
+        let _ = ctx.frame(&mut target_h2, &mut app);
+        assert_eq!(app.last_popup_size, Some((POPUP_WIDTH, h4)));
+
+        // Delayed OS report for h3 arrives -> must NOT be mistaken for user drag!
+        let mut target_h3 = Offscreen::new_transparent(POPUP_WIDTH, h3, 1.0).unwrap();
+        let _ = ctx.frame(&mut target_h3, &mut app);
+        assert_eq!(
+            app.config.popup_height, None,
+            "delayed intermediate programmatic size must not lock popup_height"
+        );
+
+        // OS report for h4 arrives -> queue drained and still auto-height.
+        let mut target_h4 = Offscreen::new_transparent(POPUP_WIDTH, h4, 1.0).unwrap();
+        let _ = ctx.frame(&mut target_h4, &mut app);
+        assert!(app.pending_programmatic_sizes.is_empty());
+        assert_eq!(app.config.popup_height, None);
+    }
+
+    #[test]
+    fn auto_height_fits_all_skins_without_unexpected_scroll() {
+        let make_readings = |count: usize| -> Vec<BatteryReading> {
+            (0..count)
+                .map(|i| BatteryReading {
+                    device_id: format!("dev-{i}"),
+                    display_name: format!("设备 {i}"),
+                    kind: DeviceKind::Mouse,
+                    connection: ConnectionKind::Receiver24G,
+                    percent: Some(80),
+                    charge_state: ChargeState::Discharging,
+                    voltage_mv: Some(3950),
+                    asleep: false,
+                    vendor_id: Some(0x046D),
+                    product_id: Some(0xC547),
+                    provider: "test".into(),
+                    confirmed_at_unix: 1_766_300_000,
+                })
+                .collect()
+        };
+
+        let mut failures = Vec::new();
+        for layout in [PopupLayout::Ring, PopupLayout::Bar] {
+            let max_rows_to_check = match layout {
+                PopupLayout::Ring => 4,
+                PopupLayout::Bar => 6,
+            };
+            for rows in 1..=max_rows_to_check {
+                let count = match layout {
+                    PopupLayout::Ring => rows * 2,
+                    PopupLayout::Bar => rows,
+                };
+                for skin in PopupSkin::ALL {
+                    let cfg = AppConfig {
+                        layout,
+                        skin,
+                        ring_max_rows: 4,
+                        bar_max_rows: 6,
+                        ..AppConfig::default()
+                    };
+                    let mut app = BatteryUiApp::new(make_readings(count), cfg);
+                    let (w, h) = app.desired_popup_size(POPUP_MAX_HEIGHT);
+                    let mut target = Offscreen::new_transparent(w, h, 1.0).unwrap();
+                    let mut ctx = Context::new(macos_dark_theme());
+                    let _ = ctx.frame(&mut target, &mut app);
+                    let _ = ctx.frame(&mut target, &mut app);
+                    let metrics = app.last_scroll_metrics.get().unwrap_or_default();
+                    let chrome = h - metrics.viewport;
+                    let max_off = metrics.max_offset();
+                    if max_off > 0.5 {
+                        failures.push(format!(
+                            "{layout:?} {skin:?} rows={rows}: win_h={h:.1} chrome={chrome:.1} viewport={:.1} extent={:.1} max_off={max_off:.1}",
+                            metrics.viewport, metrics.extent
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "auto-height overflowed scroll viewport:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn auto_height_respects_ring_and_bar_max_rows_and_work_area_cap() {
+        let mut app = BatteryUiApp::new(sample_readings(), AppConfig::default());
+        assert_eq!(app.config.ring_max_rows, 2);
+        assert_eq!(app.config.bar_max_rows, 4);
+
+        // Ring mode at default 384px (2 cols): verify uncapped heights for 1..=4 rows first.
+        app.config.layout = PopupLayout::Ring;
+        app.config.ring_max_rows = 4;
+        let ring_1_row = app.auto_popup_height_for(2, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        let ring_2_rows = app.auto_popup_height_for(4, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        let ring_3_rows = app.auto_popup_height_for(6, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        let ring_4_rows = app.auto_popup_height_for(8, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        assert_eq!(ring_1_row, POPUP_RING_HEIGHT);
+        assert!(ring_2_rows > ring_1_row);
+        assert!(ring_3_rows > ring_2_rows);
+        assert!(ring_4_rows > ring_3_rows);
+        // Default ring_max_rows = 2 caps 6 devices at 2 rows height.
+        app.config.ring_max_rows = 2;
+        assert_eq!(
+            app.auto_popup_height_for(6, POPUP_WIDTH, POPUP_MAX_HEIGHT),
+            ring_2_rows
+        );
+        // Raising ring_max_rows to 3 expands up to 3 rows, then caps 8 devices at 3 rows.
+        app.config.ring_max_rows = 3;
+        assert_eq!(
+            app.auto_popup_height_for(6, POPUP_WIDTH, POPUP_MAX_HEIGHT),
+            ring_3_rows
+        );
+        assert_eq!(
+            app.auto_popup_height_for(8, POPUP_WIDTH, POPUP_MAX_HEIGHT),
+            ring_3_rows
+        );
+        // Small monitor work area caps auto-height even when ring_max_rows allows more.
+        app.config.ring_max_rows = 4;
+        assert_eq!(app.auto_popup_height_for(8, POPUP_WIDTH, 600.0), 600.0);
+
+        // Bar mode at default 384px (1 col): default bar_max_rows = 4 caps at 4 rows.
+        app.config.layout = PopupLayout::Bar;
+        let bar_3_rows = app.auto_popup_height_for(3, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        let bar_4_rows = app.auto_popup_height_for(4, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        let bar_5_rows = app.auto_popup_height_for(5, POPUP_WIDTH, POPUP_MAX_HEIGHT);
+        assert!(bar_4_rows > bar_3_rows);
+        assert_eq!(bar_5_rows, bar_4_rows);
+        // Raising bar_max_rows to 6 expands up to 6 rows.
+        app.config.bar_max_rows = 6;
+        assert!(app.auto_popup_height_for(5, POPUP_WIDTH, POPUP_MAX_HEIGHT) > bar_4_rows);
+        assert!(
+            app.auto_popup_height_for(6, POPUP_WIDTH, POPUP_MAX_HEIGHT)
+                > app.auto_popup_height_for(5, POPUP_WIDTH, POPUP_MAX_HEIGHT)
+        );
     }
 
     #[test]
